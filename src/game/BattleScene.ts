@@ -1,0 +1,212 @@
+import Phaser from 'phaser';
+import { BALANCE } from '../shared/balance';
+import { MARKET_MAP } from '../shared/map';
+import type { MatchState, PlayerInput } from '../shared/model';
+import { tileVisible, visibleEnemies } from '../shared/simulation';
+
+type Language = 'tr' | 'en';
+type RefValue<T> = { current: T };
+type LiveInput = PlayerInput & {
+  touchMoveX: number;
+  touchMoveY: number;
+  touchFire?: boolean;
+  touchInteract?: boolean;
+  touchReload?: boolean;
+  touchSkill1?: boolean;
+  touchSkill2?: boolean;
+  touchUltimate?: boolean;
+};
+
+const tileSize = 32;
+const mapText = {
+  tr: { a: 'FISKIYE', b: 'SAAT' },
+  en: { a: 'FOUNTAIN', b: 'CLOCK' },
+};
+
+export class BattleScene extends Phaser.Scene {
+  private graphics!: Phaser.GameObjects.Graphics;
+  private readonly stateRef: RefValue<MatchState | null>;
+  private readonly inputRef: RefValue<LiveInput>;
+  private readonly language: Language;
+  private keys?: Record<string, Phaser.Input.Keyboard.Key>;
+  private pointerFire = false;
+  private mapDrawn = false;
+  private audio?: AudioContext;
+  private previousAmmo = -1;
+  private lastDraw = 0;
+
+  constructor(stateRef: RefValue<MatchState | null>, inputRef: RefValue<LiveInput>, language: Language) {
+    super('Battle');
+    this.stateRef = stateRef;
+    this.inputRef = inputRef;
+    this.language = language;
+  }
+
+  create(): void {
+    this.graphics = this.add.graphics();
+    this.graphics.setDepth(5);
+    this.cameras.main.setBounds(0, 0, 31 * tileSize, 21 * tileSize);
+    this.cameras.main.setZoom(1.65);
+    this.drawMarket();
+    this.keys = this.input.keyboard?.addKeys('W,A,S,D,R,E,ONE,TWO,Q') as Record<string, Phaser.Input.Keyboard.Key>;
+    this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
+      this.inputRef.current.aimX = pointer.worldX / tileSize;
+      this.inputRef.current.aimY = pointer.worldY / tileSize;
+    });
+    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
+      if (pointer.leftButtonDown()) {
+        this.pointerFire = true;
+        if (this.stateRef.current && !this.stateRef.current.players.find(player => player.human)?.alive) {
+          this.inputRef.current.echo = { x: pointer.worldX / tileSize, y: pointer.worldY / tileSize };
+        }
+      }
+    });
+    this.input.on('pointerup', () => { this.pointerFire = false; });
+    const human = this.stateRef.current?.players.find(player => player.human);
+    if (human) this.cameras.main.centerOn(human.x * tileSize, human.y * tileSize);
+  }
+
+  update(time: number): void {
+    const state = this.stateRef.current;
+    const human = state?.players.find(player => player.human);
+    const keys = this.keys;
+    if (!state || !human || !keys) return;
+    const live = this.inputRef.current;
+    live.moveX = Number(keys.D!.isDown) - Number(keys.A!.isDown) + live.touchMoveX;
+    live.moveY = Number(keys.S!.isDown) - Number(keys.W!.isDown) + live.touchMoveY;
+    live.moveX = Math.max(-1, Math.min(1, live.moveX));
+    live.moveY = Math.max(-1, Math.min(1, live.moveY));
+    live.fire = this.pointerFire || !!live.touchFire;
+    live.reload = keys.R!.isDown || !!live.touchReload;
+    live.interact = keys.E!.isDown || !!live.touchInteract;
+    live.skill1 = keys.ONE!.isDown || !!live.touchSkill1;
+    live.skill2 = keys.TWO!.isDown || !!live.touchSkill2;
+    live.ultimate = keys.Q!.isDown || !!live.touchUltimate;
+    this.cameras.main.centerOn(human.x * tileSize, human.y * tileSize);
+    if (human.ammo < this.previousAmmo) this.playShot();
+    this.previousAmmo = human.ammo;
+    if (time - this.lastDraw >= 1000 / BALANCE.tickRate) {
+      this.lastDraw = time;
+      this.drawWorld(state, human);
+    }
+  }
+
+  private drawMarket(): void {
+    if (this.mapDrawn) return;
+    this.mapDrawn = true;
+    const map = this.add.graphics();
+    map.setDepth(0);
+    MARKET_MAP.forEach((row, y) => [...row].forEach((tile, x) => {
+      const px = x * tileSize;
+      const py = y * tileSize;
+      const color = tile === '#' ? 0x26313c : tile === 'A' || tile === 'B' ? 0x8f7658 : 0x495449;
+      map.fillStyle(color, 1);
+      map.fillRect(px, py, tileSize, tileSize);
+      map.lineStyle(1, 0x18232a, 0.42);
+      map.strokeRect(px, py, tileSize, tileSize);
+      if (tile === 'b') {
+        map.fillStyle(0x6c8953, 1);
+        map.fillCircle(px + 12, py + 17, 8);
+        map.fillCircle(px + 22, py + 13, 7);
+        map.fillStyle(0xacc277, 0.8);
+        map.fillCircle(px + 13, py + 15, 2);
+      }
+      if (tile === 'A' || tile === 'B') {
+        map.fillStyle(tile === 'A' ? 0xd2ad67 : 0x9b8054, 0.45);
+        map.fillCircle(px + 16, py + 16, 10);
+      }
+    }));
+    this.add.text(5.2 * tileSize, 4.1 * tileSize, `A  ${mapText[this.language].a}`, { color: '#f6d897', fontFamily: 'Arial', fontSize: '12px', fontStyle: 'bold' }).setDepth(6);
+    this.add.text(24 * tileSize, 4.1 * tileSize, `B  ${mapText[this.language].b}`, { color: '#f6d897', fontFamily: 'Arial', fontSize: '12px', fontStyle: 'bold' }).setDepth(6);
+  }
+
+  private drawWorld(state: MatchState, human: NonNullable<MatchState['players'][number]>): void {
+    const graphics = this.graphics;
+    graphics.clear();
+    for (let y = 0; y < 21; y++) {
+      for (let x = 0; x < 31; x++) {
+        if (!tileVisible(state, human.team, { x: x + 0.5, y: y + 0.5 })) {
+          graphics.fillStyle(0x0b111a, 0.72);
+          graphics.fillRect(x * tileSize, y * tileSize, tileSize, tileSize);
+        }
+      }
+    }
+    for (const smoke of state.smokeFields) {
+      if (smoke.kind === 'trap' && smoke.ownerTeam !== human.team) continue;
+      if (smoke.kind === 'wall' && smoke.endX !== undefined && smoke.endY !== undefined) {
+        graphics.lineStyle(9, smoke.ownerTeam === human.team ? 0x6da6be : 0x9f6860, 0.9);
+        graphics.lineBetween(smoke.x * tileSize, smoke.y * tileSize, smoke.endX * tileSize, smoke.endY * tileSize);
+      } else {
+        const color = smoke.kind === 'toxic' ? 0x70b75b : smoke.kind === 'blackout' ? 0x161923 :
+          smoke.kind === 'trap' ? 0xf0c44e : smoke.kind === 'turret' ? 0x97adbe : smoke.ownerTeam === human.team ? 0x7f68a3 : 0x303743;
+        graphics.fillStyle(color, smoke.kind === 'trap' ? 0.9 : 0.65);
+        graphics.fillCircle(smoke.x * tileSize, smoke.y * tileSize, smoke.radius * tileSize);
+      }
+    }
+    for (const marker of state.echoMarkers) {
+      if (marker.ownerTeam === human.team) continue;
+      graphics.lineStyle(marker.warning > 0 ? 3 : 2, 0xffc83d, 0.95);
+      graphics.strokeCircle(marker.x * tileSize, marker.y * tileSize, BALANCE.echo.radius * tileSize);
+      if (marker.warning > 0) {
+        graphics.fillStyle(0xffc83d, 0.3);
+        graphics.fillCircle(marker.x * tileSize, marker.y * tileSize, 7);
+      }
+    }
+    const carrier = state.players.find(actor => actor.id === state.core.carrierId);
+    const enemies = visibleEnemies(state, human.team);
+    const coreKnown = state.core.status === 'planted' ||
+      state.core.status === 'carried' && (carrier?.team === human.team || carrier !== undefined && enemies.includes(carrier)) ||
+      state.core.status === 'dropped' && human.team === state.attackers && tileVisible(state, human.team, state.core);
+    if (coreKnown) {
+      graphics.fillStyle(state.core.status === 'planted' ? 0xff594f : 0xffc83d, 1);
+      graphics.fillCircle(state.core.x * tileSize, state.core.y * tileSize, 9);
+      graphics.lineStyle(2, 0xffffff, 0.9);
+      graphics.strokeCircle(state.core.x * tileSize, state.core.y * tileSize, 14);
+    }
+    for (const target of state.players) {
+      const echoSeen = state.echoMarkers.some(marker => marker.ownerTeam === human.team && marker.reveal > 0 &&
+        target.team !== human.team && Math.hypot(target.x - marker.x, target.y - marker.y) <= BALANCE.echo.radius);
+      if (!target.alive || target.team !== human.team && !enemies.includes(target) && !echoSeen) continue;
+      const x = target.x * tileSize;
+      const y = target.y * tileSize;
+      const color = target.team === human.team ? 0x52a9ff : 0xff6159;
+      graphics.fillStyle(color, 1);
+      graphics.fillCircle(x, y, 10);
+      graphics.lineStyle(3, target.human ? 0xffc83d : 0x14202c, 1);
+      graphics.strokeCircle(x, y, 12);
+      if (target.shotFlash > 0) {
+        graphics.fillStyle(0xffc83d, 0.9);
+        graphics.fillCircle(x + 16, y - 8, 7);
+      }
+      if (target.damageFlash > 0.35) {
+        graphics.fillStyle(0xffffff, 0.9);
+        graphics.fillCircle(x, y, 15);
+        const damageLabel = this.add.text(x + 10, y - 20, `${target.lastDamage}`, { color: '#ffe36a', fontSize: '12px', fontStyle: 'bold' }).setDepth(11);
+        this.time.delayedCall(350, () => damageLabel.destroy());
+      }
+      graphics.fillStyle(0x111827, 1);
+      graphics.fillRect(x - 12, y - 19, 24, 4);
+      graphics.fillStyle(target.hp > 50 ? 0x70d497 : 0xff765f, 1);
+      graphics.fillRect(x - 12, y - 19, 24 * target.hp / BALANCE.heroes[target.hero].hp, 4);
+    }
+  }
+
+  private playShot(): void {
+    try {
+      this.audio ??= new AudioContext();
+      const oscillator = this.audio.createOscillator();
+      const gain = this.audio.createGain();
+      oscillator.type = 'triangle';
+      oscillator.frequency.setValueAtTime(220, this.audio.currentTime);
+      oscillator.frequency.exponentialRampToValueAtTime(75, this.audio.currentTime + 0.07);
+      gain.gain.setValueAtTime(0.035, this.audio.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, this.audio.currentTime + 0.07);
+      oscillator.connect(gain);
+      gain.connect(this.audio.destination);
+      oscillator.start();
+      oscillator.stop(this.audio.currentTime + 0.07);
+    } catch {
+      // Audio is an enhancement; browsers may disable it before user interaction.
+    }
+  }
+}

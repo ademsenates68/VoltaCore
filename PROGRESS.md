@@ -16,8 +16,10 @@ Status: implemented and locally verified; the Stage 1 transition gate remains op
 - The app is a local React/TypeScript/Phaser game. It contains no account, Firebase, matchmaking, server, or remote asset requirement; all UI and game assets are local.
 - The production app defers loading Phaser and the battle scene until the player starts a match, and surfaces a loading error rather than silently failing.
 - Live browser verification on the local app showed the hero-selection screen, a running 16:9 match canvas, round timer/score/objective/HUD, and all five bots labeled BOT. The temporary dev server was local-only.
-- Automated gameplay coverage includes map dimensions and visibility, wall collision, preparation movement bounds, ordinary/precision damage, plant/defuse/timeout/wipes, Core drop and pickup, ability effects, and bot setup.
-- The final `npm test` run passed: 2 test files, 14 tests. `npm run typecheck` passed. `npm run build` passed; Vite reported the separately loaded Phaser chunk at 1,208.43 kB minified (332.40 kB gzip), above its 500 kB advisory threshold. `npm audit --omit=dev` reported 0 vulnerabilities.
+- Merge-base review found and fixed smoke not blocking sight or shots, hidden enemy deployables rendered outside team vision, unbalanced side assignment on a fifth round, invalid SIS ultimate charge consumption, KILIT wall input suppressing a simultaneous shot, and turret fire/shots not respecting turret line of sight/health. Dead bots now use their once-per-round Echo when a teammate remains alive.
+- Fire feedback now includes a direction-aware muzzle flash, subtle camera recoil, shooter hit confirmation, precision-colored damage, and optional precision audio/haptics. Gameplay tuning is centralized in the typed balance module.
+- Automated gameplay coverage includes map dimensions and visibility, smoke/wall obstruction, hidden deployable filtering, turret obstruction and destruction, preparation movement bounds, ordinary/precision damage feedback, plant/defuse/timeout/wipes, Core drop and pickup, ability targeting, Echo use, and bot setup.
+- The latest `npm test` run passed: 2 test files, 21 tests. `npm run typecheck` passed. `npm run build` passed; Vite reported the separately loaded Phaser chunk at 1,208.43 kB minified (332.40 kB gzip), above its 500 kB advisory threshold. `npm audit` reported 0 vulnerabilities.
 
 ### Gate checklist
 
@@ -35,8 +37,9 @@ Status: implemented and locally verified; the Stage 1 transition gate remains op
 
 ## Commands and results
 
-- `npm test` — passed (2 files, 14 tests).
+- `npm test` — passed (2 files, 21 tests).
 - `npm run typecheck` — passed.
 - `npm run build` — passed; Vite emitted a bundle-size advisory for the dynamically loaded Phaser chunk.
-- `npm audit --omit=dev` — 0 vulnerabilities.
+- `npm audit` — 0 vulnerabilities.
 - Browser: local app loaded; start button opened a live 16:9 match canvas with 5 BOT roster entries and active HUD. This was a desktop browser check, not a phone play-test.
+- Merge-base PR review added focused regression tests for smoke LOS, hidden enemy effect visibility, final-round side balance, turret behavior, invalid skill inputs, precision-hit feedback, and bot Echo. Phone device verification remains a separate unchecked manual item.

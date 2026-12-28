@@ -19,7 +19,11 @@ export interface PlayerState {
   reload: number;
   fireCooldown: number;
   shotFlash: number;
+  shotAngle: number;
   lastDamage: number;
+  lastHitPrecision: boolean;
+  hitConfirm: number;
+  hitConfirmPrecision: boolean;
   plantProgress: number;
   defuseProgress: number;
   echoUsed: boolean;
@@ -66,6 +70,7 @@ export interface MatchState {
   round: number;
   score: Record<Team, number>;
   attackers: Team;
+  startingAttackers: Team;
   roundTime: number;
   phaseTime: number;
   roundWinner?: Team;

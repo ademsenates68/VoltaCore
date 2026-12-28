@@ -2,7 +2,7 @@ import Phaser from 'phaser';
 import { BALANCE } from '../shared/balance';
 import { MARKET_MAP } from '../shared/map';
 import type { MatchState, PlayerInput } from '../shared/model';
-import { tileVisible, visibleEnemies } from '../shared/simulation';
+import { tileVisible, visibleEffects, visibleEnemies } from '../shared/simulation';
 
 type Language = 'tr' | 'en';
 type RefValue<T> = { current: T };
@@ -18,6 +18,8 @@ type LiveInput = PlayerInput & {
 };
 
 const tileSize = 32;
+const mapWidth = MARKET_MAP[0]!.length;
+const mapHeight = MARKET_MAP.length;
 const mapText = {
   tr: { a: 'FISKIYE', b: 'SAAT' },
   en: { a: 'FOUNTAIN', b: 'CLOCK' },
@@ -33,6 +35,8 @@ export class BattleScene extends Phaser.Scene {
   private mapDrawn = false;
   private audio?: AudioContext;
   private previousAmmo = -1;
+  private previousHumanHp = -1;
+  private previousHitConfirm = 0;
   private lastDraw = 0;
 
   constructor(stateRef: RefValue<MatchState | null>, inputRef: RefValue<LiveInput>, language: Language) {
@@ -45,7 +49,7 @@ export class BattleScene extends Phaser.Scene {
   create(): void {
     this.graphics = this.add.graphics();
     this.graphics.setDepth(5);
-    this.cameras.main.setBounds(0, 0, 31 * tileSize, 21 * tileSize);
+    this.cameras.main.setBounds(0, 0, mapWidth * tileSize, mapHeight * tileSize);
     this.cameras.main.setZoom(1.65);
     this.drawMarket();
     this.keys = this.input.keyboard?.addKeys('W,A,S,D,R,E,ONE,TWO,Q') as Record<string, Phaser.Input.Keyboard.Key>;
@@ -83,8 +87,19 @@ export class BattleScene extends Phaser.Scene {
     live.skill2 = keys.TWO!.isDown || !!live.touchSkill2;
     live.ultimate = keys.Q!.isDown || !!live.touchUltimate;
     this.cameras.main.centerOn(human.x * tileSize, human.y * tileSize);
-    if (human.ammo < this.previousAmmo) this.playShot();
+    if (human.ammo < this.previousAmmo) {
+      this.playShot();
+      this.cameras.main.shake(BALANCE.feedback.recoilDurationMs, BALANCE.feedback.recoilIntensity);
+    }
+    const precisionHit = (human.lastHitPrecision && human.hp < this.previousHumanHp) ||
+      (human.hitConfirmPrecision && human.hitConfirm > this.previousHitConfirm);
+    if (precisionHit) {
+      this.playPrecisionHit();
+      navigator.vibrate?.(BALANCE.feedback.precisionVibrationMs);
+    }
     this.previousAmmo = human.ammo;
+    this.previousHumanHp = human.hp;
+    this.previousHitConfirm = human.hitConfirm;
     if (time - this.lastDraw >= 1000 / BALANCE.tickRate) {
       this.lastDraw = time;
       this.drawWorld(state, human);
@@ -123,16 +138,15 @@ export class BattleScene extends Phaser.Scene {
   private drawWorld(state: MatchState, human: NonNullable<MatchState['players'][number]>): void {
     const graphics = this.graphics;
     graphics.clear();
-    for (let y = 0; y < 21; y++) {
-      for (let x = 0; x < 31; x++) {
+    for (let y = 0; y < mapHeight; y++) {
+      for (let x = 0; x < mapWidth; x++) {
         if (!tileVisible(state, human.team, { x: x + 0.5, y: y + 0.5 })) {
           graphics.fillStyle(0x0b111a, 0.72);
           graphics.fillRect(x * tileSize, y * tileSize, tileSize, tileSize);
         }
       }
     }
-    for (const smoke of state.smokeFields) {
-      if (smoke.kind === 'trap' && smoke.ownerTeam !== human.team) continue;
+    for (const smoke of visibleEffects(state, human.team)) {
       if (smoke.kind === 'wall' && smoke.endX !== undefined && smoke.endY !== undefined) {
         graphics.lineStyle(9, smoke.ownerTeam === human.team ? 0x6da6be : 0x9f6860, 0.9);
         graphics.lineBetween(smoke.x * tileSize, smoke.y * tileSize, smoke.endX * tileSize, smoke.endY * tileSize);
@@ -176,18 +190,29 @@ export class BattleScene extends Phaser.Scene {
       graphics.strokeCircle(x, y, 12);
       if (target.shotFlash > 0) {
         graphics.fillStyle(0xffc83d, 0.9);
-        graphics.fillCircle(x + 16, y - 8, 7);
+        graphics.fillCircle(x + Math.cos(target.shotAngle) * 16, y + Math.sin(target.shotAngle) * 16, 7);
       }
-      if (target.damageFlash > 0.35) {
+      if (target.damageFlash > BALANCE.feedback.damageFlashThreshold) {
         graphics.fillStyle(0xffffff, 0.9);
         graphics.fillCircle(x, y, 15);
-        const damageLabel = this.add.text(x + 10, y - 20, `${target.lastDamage}`, { color: '#ffe36a', fontSize: '12px', fontStyle: 'bold' }).setDepth(11);
+        const damageLabel = this.add.text(x + 10, y - 20, `${target.lastDamage}`, { color: target.lastHitPrecision ? '#ffe36a' : '#ffffff', fontSize: '12px', fontStyle: 'bold' }).setDepth(11);
         this.time.delayedCall(350, () => damageLabel.destroy());
       }
       graphics.fillStyle(0x111827, 1);
       graphics.fillRect(x - 12, y - 19, 24, 4);
-      graphics.fillStyle(target.hp > 50 ? 0x70d497 : 0xff765f, 1);
+      graphics.fillStyle(target.hp > BALANCE.feedback.lowHealthThreshold ? 0x70d497 : 0xff765f, 1);
       graphics.fillRect(x - 12, y - 19, 24 * target.hp / BALANCE.heroes[target.hero].hp, 4);
+    }
+    if (human.hitConfirm > 0) {
+      const aim = this.inputRef.current;
+      const x = aim.aimX * tileSize;
+      const y = aim.aimY * tileSize;
+      const color = human.hitConfirmPrecision ? 0xffd24a : 0xffffff;
+      graphics.lineStyle(2, color, 0.95);
+      graphics.lineBetween(x - 8, y - 8, x - 3, y - 3);
+      graphics.lineBetween(x + 8, y - 8, x + 3, y - 3);
+      graphics.lineBetween(x - 8, y + 8, x - 3, y + 3);
+      graphics.lineBetween(x + 8, y + 8, x + 3, y + 3);
     }
   }
 
@@ -207,6 +232,25 @@ export class BattleScene extends Phaser.Scene {
       oscillator.stop(this.audio.currentTime + 0.07);
     } catch {
       // Audio is an enhancement; browsers may disable it before user interaction.
+    }
+  }
+
+  private playPrecisionHit(): void {
+    try {
+      this.audio ??= new AudioContext();
+      const oscillator = this.audio.createOscillator();
+      const gain = this.audio.createGain();
+      oscillator.type = 'sine';
+      oscillator.frequency.setValueAtTime(660, this.audio.currentTime);
+      oscillator.frequency.exponentialRampToValueAtTime(440, this.audio.currentTime + 0.08);
+      gain.gain.setValueAtTime(0.035, this.audio.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, this.audio.currentTime + 0.08);
+      oscillator.connect(gain);
+      gain.connect(this.audio.destination);
+      oscillator.start();
+      oscillator.stop(this.audio.currentTime + 0.08);
+    } catch {
+      // Haptics and hit audio are optional browser features.
     }
   }
 }

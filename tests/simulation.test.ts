@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BALANCE } from '../src/shared/balance';
-import { applyDamage, createMatch, tickGame, visibleEnemies } from '../src/shared/simulation';
+import { applyDamage, createMatch, tickGame, visibleEffects, visibleEnemies } from '../src/shared/simulation';
 import type { MatchState, PlayerState } from '../src/shared/model';
 
 function activeMatch(): MatchState {
@@ -54,7 +54,7 @@ describe('offline match simulation', () => {
   });
 
   it('applies precise and ordinary damage at the correct rates', () => {
-    for (const [offset, expected] of [[0, 84], [0.2, 88]] as const) {
+    for (const [offset, expected, precision] of [[0, 84, true], [0.2, 88, false]] as const) {
       const state = activeMatch();
       const shooter = human(state);
       const target = state.players.find(player => player.team !== shooter.team)!;
@@ -65,7 +65,39 @@ describe('offline match simulation', () => {
         shooter.ammo = 1; shooter.reload = 0;
       tickGame(state, { moveX: 0, moveY: 0, aimX: target.x, aimY: 9.5, fire: true });
       expect(target.hp).toBe(expected);
+      expect(target.lastHitPrecision).toBe(precision);
+      expect(shooter.hitConfirmPrecision).toBe(precision);
+      expect(shooter.hitConfirm).toBeGreaterThan(0);
     }
+  });
+
+  it('returns both teams to the randomly assigned starting sides for a fifth round', () => {
+    const state = createMatch('KOR', 2);
+    state.round = 4;
+    state.attackers = state.startingAttackers === 'sun' ? 'moon' : 'sun';
+    state.score = { sun: 2, moon: 2 };
+    state.phase = 'round-result';
+    state.phaseTime = 0;
+
+    tickGame(state, { moveX: 0, moveY: 0, aimX: 0, aimY: 0 });
+
+    expect(state.round).toBe(5);
+    expect(state.attackers).toBe(state.startingAttackers);
+  });
+
+  it('filters hidden enemy deployables from the renderable effects projection', () => {
+    const state = activeMatch();
+    const viewer = human(state);
+    const enemyTeam: PlayerState['team'] = viewer.team === 'sun' ? 'moon' : 'sun';
+    const farY = viewer.y < 10 ? 19.5 : 1.5;
+    const visibleSmoke = { x: viewer.x + 1, y: viewer.y, kind: 'smoke' as const, radius: 2, duration: 5, ownerTeam: enemyTeam };
+    const hiddenTurret = { x: 15.5, y: farY, kind: 'turret' as const, radius: 0.35, duration: 10, ownerTeam: enemyTeam, hp: 300 };
+    const friendlySmoke = { x: 15.5, y: farY, kind: 'smoke' as const, radius: 2, duration: 5, ownerTeam: viewer.team };
+    const enemyTrap = { x: viewer.x + 1, y: viewer.y, kind: 'trap' as const, radius: 0.18, duration: 60, ownerTeam: enemyTeam };
+    state.players.forEach(player => { player.alive = player === viewer; });
+    state.smokeFields = [visibleSmoke, hiddenTurret, friendlySmoke, enemyTrap];
+
+    expect(visibleEffects(state, viewer.team)).toEqual([visibleSmoke, friendlySmoke]);
   });
 
   it('plants after three uninterrupted seconds and defuses after four', () => {
@@ -193,6 +225,43 @@ describe('offline match simulation', () => {
     expect(visibleEnemies(state, shooter.team)).not.toContain(target);
   });
 
+  it('blocks shots and vision through smoke while preserving SIS own-smoke vision', () => {
+    const state = activeMatch();
+    const shooter = human(state);
+    const target = state.players.find(player => player.team !== shooter.team)!;
+    quiet(state, [shooter, target]);
+    shooter.x = 10.5; shooter.y = 9.5;
+    target.x = 14.5; target.y = 9.5;
+    target.hp = 100;
+    state.smokeFields.push({
+      x: 12.5, y: 9.5, kind: 'smoke', radius: 0.8, duration: 5,
+      ownerTeam: target.team,
+    });
+
+    expect(visibleEnemies(state, shooter.team)).not.toContain(target);
+    tickGame(state, { moveX: 0, moveY: 0, aimX: target.x, aimY: target.y, fire: true });
+    expect(target.hp).toBe(100);
+
+    const sisState = activeMatch();
+    const sis = human(sisState);
+    const sisTarget = sisState.players.find(player => player.team !== sis.team)!;
+    quiet(sisState, [sis, sisTarget]);
+    sis.hero = 'SIS';
+    sis.x = 10.5; sis.y = 9.5;
+    sisTarget.x = 12.5; sisTarget.y = 9.5;
+    sisState.smokeFields.push({
+      x: 10.5, y: 9.5, kind: 'smoke', radius: 2.5, duration: 5,
+      ownerTeam: sis.team,
+    });
+
+    expect(visibleEnemies(sisState, sis.team)).toContain(sisTarget);
+    sisState.smokeFields.push({
+      x: 11.5, y: 9.5, kind: 'smoke', radius: 0.4, duration: 5,
+      ownerTeam: sis.team,
+    });
+    expect(visibleEnemies(sisState, sis.team)).not.toContain(sisTarget);
+  });
+
   it('runs the KOR, SIS, and KILIT skill effects and ultimate charge', () => {
     const kor = activeMatch();
     const korPlayer = human(kor);
@@ -246,6 +315,72 @@ describe('offline match simulation', () => {
     expect(visibleEnemies(kilit, kilitPlayer.team)).toContain(kilitTarget);
   });
 
+  it('does not spend SIS ultimate charge when the selected point is out of range', () => {
+    const state = activeMatch();
+    const actor = human(state);
+    quiet(state, [actor]);
+    actor.hero = 'SIS';
+    actor.reload = 0;
+    actor.ultimateCharge = BALANCE.ultimateCost.SIS;
+
+    tickGame(state, {
+      moveX: 0, moveY: 0, aimX: actor.x + BALANCE.skills.sisBlackout.range + 1, aimY: actor.y, ultimate: true,
+    });
+
+    expect(actor.ultimateCharge).toBe(BALANCE.ultimateCost.SIS);
+    expect(state.smokeFields.some(field => field.kind === 'blackout')).toBe(false);
+  });
+
+  it('lets a KILIT shot fire when a wall placement is out of range', () => {
+    const state = activeMatch();
+    const shooter = human(state);
+    const target = state.players.find(player => player.team !== shooter.team)!;
+    quiet(state, [shooter, target]);
+    shooter.hero = 'KILIT';
+    shooter.x = 10.5; shooter.y = 9.5;
+    shooter.ammo = 1; shooter.reload = 0;
+    target.x = 13.5; target.y = 9.5; target.hp = 100;
+
+    tickGame(state, { moveX: 0, moveY: 0, aimX: 17.5, aimY: 9.5, skill2: true, fire: true });
+
+    expect(state.smokeFields.some(field => field.kind === 'wall')).toBe(false);
+    expect(target.hp).toBeLessThan(100);
+  });
+
+  it('stops KILIT turret fire at a visible target when a wall blocks its line of sight', () => {
+    const state = activeMatch();
+    const humanPlayer = human(state);
+    const target = state.players.find(player => player.team !== humanPlayer.team)!;
+    quiet(state, [humanPlayer, target]);
+    humanPlayer.x = 14.5; humanPlayer.y = 8.5;
+    target.x = 14.5; target.y = 9.5; target.hp = 100;
+    const team = humanPlayer.team === 'sun' ? 'moon' : 'sun';
+    state.smokeFields.push(
+      { x: 10.5, y: 9.5, kind: 'turret', radius: 0.35, duration: 10, ownerTeam: team, hp: 300, fireCooldown: 0 },
+      { x: 12.5, y: 9.5, endX: 12.5, endY: 11.5, kind: 'wall', radius: 0.25, duration: 8, ownerTeam: target.team },
+    );
+
+    tickGame(state, { moveX: 0, moveY: 0, aimX: humanPlayer.x, aimY: humanPlayer.y });
+
+    expect(target.hp).toBe(100);
+  });
+
+  it('lets players damage and destroy a visible enemy turret', () => {
+    const state = activeMatch();
+    const shooter = human(state);
+    const target = state.players.find(player => player.team !== shooter.team)!;
+    quiet(state, [shooter, target]);
+    shooter.x = 10.5; shooter.y = 9.5; shooter.ammo = 1; shooter.reload = 0;
+    target.x = 14.5; target.y = 9.5; target.hp = 100;
+    const turret = { x: 12.5, y: 9.5, kind: 'turret' as const, radius: 0.35, duration: 10, ownerTeam: target.team, hp: 12 };
+    state.smokeFields.push(turret);
+
+    tickGame(state, { moveX: 0, moveY: 0, aimX: target.x, aimY: target.y, fire: true });
+
+    expect(state.smokeFields).not.toContain(turret);
+    expect(target.hp).toBe(100);
+  });
+
   it('shares only valid team vision and applies bush concealment', () => {
     const state = activeMatch();
     const friendly = human(state);
@@ -273,6 +408,14 @@ describe('offline match simulation', () => {
     }
     expect(actor.echoUsed).toBe(true);
     expect(state.echoMarkers).toHaveLength(1);
+
+    const botEcho = activeMatch();
+    const teammate = human(botEcho);
+    const deadBot = botEcho.players.find(player => !player.human && player.team === teammate.team)!;
+    deadBot.alive = false;
+    tickGame(botEcho, { moveX: 0, moveY: 0, aimX: teammate.x, aimY: teammate.y });
+    expect(deadBot.echoUsed).toBe(true);
+    expect(botEcho.echoMarkers.some(marker => marker.ownerTeam === teammate.team)).toBe(true);
 
     const reload = activeMatch();
     const shooter = human(reload);

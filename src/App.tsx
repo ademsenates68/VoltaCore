@@ -54,6 +54,7 @@ const heroCopy: Record<Hero, { title: string; role: Record<Language, string>; ki
 
 const emptyInput = (): LiveInput => ({ moveX: 0, moveY: 0, touchMoveX: 0, touchMoveY: 0, aimX: 15.5, aimY: 10.5 });
 const tileSize = 32;
+const mapWidth = MARKET_MAP[0]!.length;
 export default function App() {
   const [screen, setScreen] = useState<Screen>('home');
   const [hero, setHero] = useState<Hero>('KOR');
@@ -102,8 +103,8 @@ export default function App() {
       const game = new Phaser.Game({
         type: Phaser.AUTO,
         parent: canvasRef.current,
-        width: 31 * tileSize,
-        height: Math.round((31 * tileSize) * 9 / 16),
+        width: mapWidth * tileSize,
+        height: Math.round((mapWidth * tileSize) * 9 / 16),
         backgroundColor: '#26313c',
         render: { antialias: true, pixelArt: false },
         scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
@@ -258,8 +259,8 @@ export default function App() {
 
       <aside className="mini-map" aria-label={text.map}>
         <div className="mini-map-label">{text.map} <span>· CORE RUSH</span></div>
-        <svg viewBox="0 0 31 21" role="img" aria-label={text.map}>
-          <rect width="31" height="21" fill="#3f4a4a" />
+        <svg viewBox={`0 0 ${mapWidth} ${MARKET_MAP.length}`} role="img" aria-label={text.map}>
+          <rect width={mapWidth} height={MARKET_MAP.length} fill="#3f4a4a" />
           {MARKET_MAP.flatMap((row, y) => [...row].flatMap((tile, x) => {
             if (tile === '#') return [<rect key={`${x}-${y}`} x={x} y={y} width="1" height="1" fill="#202a34" />];
             if (tile === 'b') return [<rect key={`${x}-${y}`} x={x} y={y} width="1" height="1" fill="#687a52" />];

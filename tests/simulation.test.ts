@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { BALANCE } from '../src/shared/balance';
-import { applyDamage, createMatch, tickGame, visibleEffects, visibleEnemies } from '../src/shared/simulation';
-import type { MatchState, PlayerState } from '../src/shared/model';
+import { BALANCE, type Hero } from '../src/shared/balance';
+import { applyDamage, confirmHeroSelection, createMatch, tickGame, visibleEffects, visibleEnemies } from '../src/shared/simulation';
+import type { BotDifficulty, MatchState, PlayerState } from '../src/shared/model';
 
-function activeMatch(): MatchState {
-  const state = createMatch('KOR', 2);
+function activeMatch(hero: Hero = 'KOR', difficulty: BotDifficulty = 'easy'): MatchState {
+  const state = createMatch(hero, 2, difficulty);
+  confirmHeroSelection(state);
   state.phase = 'active';
   state.phaseTime = state.roundTime;
   state.roundTime = 60;
@@ -45,6 +46,7 @@ describe('offline match simulation', () => {
     expect(actor.x).toBeGreaterThanOrEqual(8.28);
 
     const preparation = createMatch('KOR', 2);
+    confirmHeroSelection(preparation);
     const spawner = human(preparation);
     for (let tick = 0; tick < 45; tick++) {
       tickGame(preparation, { moveX: -1, moveY: 0, aimX: spawner.x, aimY: spawner.y });

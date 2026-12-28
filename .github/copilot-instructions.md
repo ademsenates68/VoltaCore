@@ -12,4 +12,5 @@
 - Preserve existing project data and unrelated working-tree changes.
 - Add focused tests for gameplay rules, map validation, visibility, and match flow.
 - Run relevant tests and a production build; record actual evidence in `PROGRESS.md`.
-- Commit each completed Stage 1 sub-part separately; do not start Stage 2 before its gate.
+- Implement only the currently requested stage; do not start the next stage before its gate.
+- Keep physical-device checks explicitly manual and never mark them complete without evidence.

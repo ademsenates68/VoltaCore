@@ -2,8 +2,9 @@ import type { Hero, } from './balance';
 import type { Point } from './map';
 
 export type Team = 'sun' | 'moon';
+export type BotDifficulty = 'easy' | 'normal' | 'hard';
 export type CoreStatus = 'carried' | 'dropped' | 'planted';
-export type MatchPhase = 'preparation' | 'active' | 'round-result' | 'finished';
+export type MatchPhase = 'hero-select' | 'preparation' | 'active' | 'round-result' | 'finished';
 
 export interface PlayerState {
   id: string;
@@ -33,6 +34,22 @@ export interface PlayerState {
   damageFlash: number;
   blind: number;
   rooted: number;
+  stunned: number;
+  slowTime: number;
+  slowMultiplier: number;
+  speedTime: number;
+  speedMultiplier: number;
+  shieldHp: number;
+  shieldTime: number;
+  shieldAngle: number;
+  weaponCharge: number;
+  stationaryTime: number;
+  shotsFired: number;
+  iceTrapsPlaced: number;
+  ultimateUsedThisRound: boolean;
+  reviveTargetId?: string;
+  reviveProgress: number;
+  reviveInterrupted: boolean;
   ultimateCharge: number;
   ultimateTime: number;
   trapsPlaced: number;
@@ -42,7 +59,7 @@ export interface PlayerState {
   revealed: number;
 }
 
-export type FieldKind = 'smoke' | 'toxic' | 'blackout' | 'trap' | 'wall' | 'turret';
+export type FieldKind = 'smoke' | 'toxic' | 'blackout' | 'trap' | 'wall' | 'turret' | 'ice';
 
 export interface EchoMarker {
   ownerTeam: Team;
@@ -62,11 +79,34 @@ export interface SmokeField extends Point {
   hp?: number;
   fireCooldown?: number;
   damageRemainder?: number;
+  ownerId?: string;
+}
+
+export interface AbilityEffect extends Point {
+  id: string;
+  kind: 'circle' | 'line';
+  mode: 'reveal' | 'blind' | 'damage-stun' | 'heal' | 'slow' | 'vortex' | 'storm' | 'ray';
+  ownerId: string;
+  ownerTeam: Team;
+  radius: number;
+  warning: number;
+  duration: number;
+  damage?: number;
+  damagePerSecond?: number;
+  healPerSecond?: number;
+  statusDuration?: number;
+  slowMultiplier?: number;
+  width?: number;
+  endX?: number;
+  endY?: number;
+  damageRemainder: number;
+  triggered: boolean;
 }
 
 export interface MatchState {
   players: PlayerState[];
   phase: MatchPhase;
+  botDifficulty: BotDifficulty;
   round: number;
   score: Record<Team, number>;
   attackers: Team;
@@ -78,6 +118,7 @@ export interface MatchState {
   core: { status: CoreStatus; carrierId?: string; x: number; y: number; fuse: number; defuseProgress: number };
   echoMarkers: EchoMarker[];
   smokeFields: SmokeField[];
+  abilityEffects: AbilityEffect[];
   notices: string[];
 }
 
@@ -92,5 +133,6 @@ export interface PlayerInput {
   skill1?: boolean;
   skill2?: boolean;
   ultimate?: boolean;
+  skillCancel?: boolean;
   echo?: Point;
 }

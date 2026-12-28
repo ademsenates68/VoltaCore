@@ -2,11 +2,11 @@
 
 ## Current scope
 
-Only Stage 1 from `GAME_SPEC.md` is authorized in this work. Stage 2 and later remain out of scope.
+Stages 1 and 2 from `GAME_SPEC.md` are implemented and locally verified. Do not begin Stage 3 before the Stage 2 gate is accepted.
 
 ## Stage 1 — Offline 3v3 bot match
 
-Status: implemented and locally verified; the Stage 1 transition gate remains open for a real phone play-test.
+Status: implemented and locally verified. Automated gameplay gate passed; physical phone play-test remains a manual item.
 
 ### Evidence recorded
 
@@ -19,7 +19,7 @@ Status: implemented and locally verified; the Stage 1 transition gate remains op
 - Merge-base review found and fixed smoke not blocking sight or shots, hidden enemy deployables rendered outside team vision, unbalanced side assignment on a fifth round, invalid SIS ultimate charge consumption, KILIT wall input suppressing a simultaneous shot, and turret fire/shots not respecting turret line of sight/health. Dead bots now use their once-per-round Echo when a teammate remains alive.
 - Fire feedback now includes a direction-aware muzzle flash, subtle camera recoil, shooter hit confirmation, precision-colored damage, and optional precision audio/haptics. Gameplay tuning is centralized in the typed balance module.
 - Automated gameplay coverage includes map dimensions and visibility, smoke/wall obstruction, hidden deployable filtering, turret obstruction and destruction, preparation movement bounds, ordinary/precision damage feedback, plant/defuse/timeout/wipes, Core drop and pickup, ability targeting, Echo use, and bot setup.
-- The latest `npm test` run passed: 2 test files, 21 tests. `npm run typecheck` passed. `npm run build` passed; Vite reported the separately loaded Phaser chunk at 1,208.43 kB minified (332.40 kB gzip), above its 500 kB advisory threshold. `npm audit` reported 0 vulnerabilities.
+- Stage 1 gameplay coverage remains in the full suite; see the current combined test result under Stage 2.
 
 ### Gate checklist
 
@@ -43,3 +43,33 @@ Status: implemented and locally verified; the Stage 1 transition gate remains op
 - `npm audit` — 0 vulnerabilities.
 - Browser: local app loaded; start button opened a live 16:9 match canvas with 5 BOT roster entries and active HUD. This was a desktop browser check, not a phone play-test.
 - Merge-base PR review added focused regression tests for smoke LOS, hidden enemy effect visibility, final-round side balance, turret behavior, invalid skill inputs, precision-hit feedback, and bot Echo. Phone device verification remains a separate unchecked manual item.
+
+## Stage 2 — Remaining heroes and bots
+
+Status: implemented; automated Stage 2 gate passed. No Stage 3 functionality is included.
+
+### Evidence recorded
+
+- Added ATMACA, DEMIR, UMAY, VEGA, and BORA to the typed `BALANCE` source with their weapon/passive/skill/ultimate values, range/cooldown/charge limits, and bot difficulty/composition tuning.
+- Added deterministic abilities and passive effects, including scan/shock/reveal, shield/charge/earthquake, healing/wind/revive, charged rifle/backstep/ice mines/ray, and third-orb splash/lightning/vortex/storm. Ability effects use warning telegraphs and team visibility; UMAY revive channel progress is shown at the ally body.
+- Added 20-second hero selection with timeout locking, unique heroes within a team, legal cross-team mirrors, composition guidance/warnings, and Easy/Normal/Hard bot settings.
+- Bots use visibility-limited targets, role-aware abilities, difficulty pacing, Echo, Core carry/plant, and retake behavior. The bot planting test keeps a distant stunned defender alive so round elimination does not prematurely reset the plant.
+- Local browser check: selected VEGA, verified the roster remained unique with the existing SIS/UMAY bots, confirmed the draft, and observed transition into preparation. This was not a phone-device test.
+- `npm test -- --run` passed: 3 test files, 30 tests, including hero ability/passive outcomes, cancellation, team filtering, warning visibility, bot skill use, objective behavior, and draft timeout/uniqueness.
+- `npm run typecheck` passed. `npm run build` passed; Vite still reports the dynamically loaded Phaser chunk above its 500 kB advisory threshold (1,208.43 kB minified, 332.40 kB gzip).
+
+### Stage 2 gate checklist
+
+- [x] All eight heroes use the typed balance module; team duplicates are prevented while cross-team mirrors remain valid.
+- [x] 20-second draft timeout, composition recommendations/warnings, and difficulty selection are implemented.
+- [x] New hero passives, skills, ultimates, cooldowns, charge consumption, cast cancellation, representative range/team validation, and visible warning effects have focused automated coverage.
+- [x] Bot skill usage across all five added heroes, difficulty pacing, visibility-limited target choice, Echo, Core plant, and retake behavior are covered.
+- [x] Local UI draft/confirm/preparation flow checked; no online, matchmaking, reward, account, or Firebase behavior was added.
+
+## Current combined validation
+
+- `npm test -- --run` — passed (3 files, 30 tests).
+- `npm run typecheck` — passed.
+- `npm run build` — passed; Vite emitted the existing Phaser chunk-size advisory.
+- Local browser — hero-selection screen loaded; VEGA selection preserved unique allied picks; confirmation entered preparation.
+- Stage 1 phone play-test — not performed; remains unchecked above.

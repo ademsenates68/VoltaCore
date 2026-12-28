@@ -2,7 +2,7 @@ import Phaser from 'phaser';
 import { BALANCE } from '../shared/balance';
 import { MARKET_MAP } from '../shared/map';
 import type { MatchState, PlayerInput } from '../shared/model';
-import { tileVisible, visibleEffects, visibleEnemies } from '../shared/simulation';
+import { tileVisible, visibleAbilityEffects, visibleEffects, visibleEnemies } from '../shared/simulation';
 
 type Language = 'tr' | 'en';
 type RefValue<T> = { current: T };
@@ -15,6 +15,7 @@ type LiveInput = PlayerInput & {
   touchSkill1?: boolean;
   touchSkill2?: boolean;
   touchUltimate?: boolean;
+  touchSkillCancel?: boolean;
 };
 
 const tileSize = 32;
@@ -52,7 +53,7 @@ export class BattleScene extends Phaser.Scene {
     this.cameras.main.setBounds(0, 0, mapWidth * tileSize, mapHeight * tileSize);
     this.cameras.main.setZoom(1.65);
     this.drawMarket();
-    this.keys = this.input.keyboard?.addKeys('W,A,S,D,R,E,ONE,TWO,Q') as Record<string, Phaser.Input.Keyboard.Key>;
+    this.keys = this.input.keyboard?.addKeys('W,A,S,D,R,E,ONE,TWO,Q,ESC') as Record<string, Phaser.Input.Keyboard.Key>;
     this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
       this.inputRef.current.aimX = pointer.worldX / tileSize;
       this.inputRef.current.aimY = pointer.worldY / tileSize;
@@ -83,9 +84,10 @@ export class BattleScene extends Phaser.Scene {
     live.fire = this.pointerFire || !!live.touchFire;
     live.reload = keys.R!.isDown || !!live.touchReload;
     live.interact = keys.E!.isDown || !!live.touchInteract;
-    live.skill1 = keys.ONE!.isDown || !!live.touchSkill1;
-    live.skill2 = keys.TWO!.isDown || !!live.touchSkill2;
-    live.ultimate = keys.Q!.isDown || !!live.touchUltimate;
+    live.skill1 = live.skill1 || Phaser.Input.Keyboard.JustDown(keys.ONE!) || !!live.touchSkill1;
+    live.skill2 = live.skill2 || Phaser.Input.Keyboard.JustDown(keys.TWO!) || !!live.touchSkill2;
+    live.ultimate = live.ultimate || (human.hero === 'UMAY' ? keys.Q!.isDown : Phaser.Input.Keyboard.JustDown(keys.Q!)) || !!live.touchUltimate;
+    live.skillCancel = live.skillCancel || keys.ESC!.isDown || !!live.touchSkillCancel;
     this.cameras.main.centerOn(human.x * tileSize, human.y * tileSize);
     if (human.ammo < this.previousAmmo) {
       this.playShot();
@@ -152,7 +154,8 @@ export class BattleScene extends Phaser.Scene {
         graphics.lineBetween(smoke.x * tileSize, smoke.y * tileSize, smoke.endX * tileSize, smoke.endY * tileSize);
       } else {
         const color = smoke.kind === 'toxic' ? 0x70b75b : smoke.kind === 'blackout' ? 0x161923 :
-          smoke.kind === 'trap' ? 0xf0c44e : smoke.kind === 'turret' ? 0x97adbe : smoke.ownerTeam === human.team ? 0x7f68a3 : 0x303743;
+          smoke.kind === 'trap' ? 0xf0c44e : smoke.kind === 'ice' ? 0x75dfff :
+            smoke.kind === 'turret' ? 0x97adbe : smoke.ownerTeam === human.team ? 0x7f68a3 : 0x303743;
         graphics.fillStyle(color, smoke.kind === 'trap' ? 0.9 : 0.65);
         graphics.fillCircle(smoke.x * tileSize, smoke.y * tileSize, smoke.radius * tileSize);
       }
@@ -164,6 +167,23 @@ export class BattleScene extends Phaser.Scene {
       if (marker.warning > 0) {
         graphics.fillStyle(0xffc83d, 0.3);
         graphics.fillCircle(marker.x * tileSize, marker.y * tileSize, 7);
+      }
+    }
+    for (const effect of visibleAbilityEffects(state, human.team)) {
+      const color = effect.mode === 'heal' ? 0x70d497 : effect.mode === 'reveal' ? 0x79d6e8 :
+        effect.mode === 'vortex' ? 0xb984ef : effect.mode === 'storm' || effect.mode === 'ray' ? 0xffc83d : 0xff745f;
+      const alpha = effect.warning > 0 ? 0.9 : 0.5;
+      if (effect.kind === 'line' && effect.endX !== undefined && effect.endY !== undefined) {
+        graphics.lineStyle(effect.warning > 0 ? 3 : 5, color, alpha);
+        graphics.lineBetween(effect.x * tileSize, effect.y * tileSize, effect.endX * tileSize, effect.endY * tileSize);
+      } else {
+        const radius = effect.radius * tileSize;
+        graphics.lineStyle(effect.warning > 0 ? 3 : 2, color, alpha);
+        graphics.strokeCircle(effect.x * tileSize, effect.y * tileSize, radius);
+        if (effect.warning === 0) {
+          graphics.fillStyle(color, 0.13);
+          graphics.fillCircle(effect.x * tileSize, effect.y * tileSize, radius);
+        }
       }
     }
     const carrier = state.players.find(actor => actor.id === state.core.carrierId);
@@ -178,14 +198,49 @@ export class BattleScene extends Phaser.Scene {
       graphics.strokeCircle(state.core.x * tileSize, state.core.y * tileSize, 14);
     }
     for (const target of state.players) {
+      if (!target.alive) {
+        if (target.team === human.team || tileVisible(state, human.team, target)) {
+          const x = target.x * tileSize;
+          const y = target.y * tileSize;
+          graphics.lineStyle(2, target.team === human.team ? 0x69baff : 0xff8278, 0.75);
+          graphics.strokeCircle(x, y, 8);
+          graphics.lineBetween(x - 4, y - 4, x + 4, y + 4);
+          graphics.lineBetween(x + 4, y - 4, x - 4, y + 4);
+          const reviver = state.players.find(actor => actor.alive && actor.hero === 'UMAY' &&
+            actor.reviveTargetId === target.id && (actor.team === human.team || enemies.includes(actor)));
+          if (reviver && reviver.reviveProgress > 0) {
+            graphics.lineStyle(2, 0xf2d16b, 0.95);
+            graphics.strokeCircle(x, y, 15);
+            graphics.fillStyle(0x111827, 0.95);
+            graphics.fillRect(x - 12, y + 17, 24, 3);
+            graphics.fillStyle(0xf2d16b, 0.95);
+            graphics.fillRect(x - 12, y + 17, 24 * Math.min(1,
+              reviver.reviveProgress / BALANCE.skills.umayRevive.channel), 3);
+          }
+        }
+        continue;
+      }
       const echoSeen = state.echoMarkers.some(marker => marker.ownerTeam === human.team && marker.reveal > 0 &&
         target.team !== human.team && Math.hypot(target.x - marker.x, target.y - marker.y) <= BALANCE.echo.radius);
-      if (!target.alive || target.team !== human.team && !enemies.includes(target) && !echoSeen) continue;
+      if (target.team !== human.team && !enemies.includes(target) && !echoSeen) continue;
       const x = target.x * tileSize;
       const y = target.y * tileSize;
       const color = target.team === human.team ? 0x52a9ff : 0xff6159;
       graphics.fillStyle(color, 1);
       graphics.fillCircle(x, y, 10);
+      if (target.shieldTime > 0) {
+        graphics.lineStyle(3, 0x85d8ff, 0.9);
+        graphics.strokeCircle(x, y, 16);
+      }
+      if (target.hero === 'KOR' && target.ultimateTime > 0) {
+        graphics.lineStyle(2, 0xff962e, 0.9);
+        graphics.strokeCircle(x, y, 19);
+      }
+      if (target.hero === 'VEGA' && target.weaponCharge > 0) {
+        const length = BALANCE.heroes.VEGA.range * tileSize;
+        graphics.lineStyle(2, 0x72dfff, 0.85);
+        graphics.lineBetween(x, y, x + Math.cos(target.shotAngle) * length, y + Math.sin(target.shotAngle) * length);
+      }
       graphics.lineStyle(3, target.human ? 0xffc83d : 0x14202c, 1);
       graphics.strokeCircle(x, y, 12);
       if (target.shotFlash > 0) {

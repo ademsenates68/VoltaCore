@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { BALANCE, type Hero } from './shared/balance';
 import { closestSite, MARKET_MAP, type Point } from './shared/map';
-import type { MatchState, PlayerInput } from './shared/model';
-import { createMatch, tickGame, tileVisible, visibleEnemies } from './shared/simulation';
+import type { BotDifficulty, MatchState, PlayerInput } from './shared/model';
+import { confirmHeroSelection, createMatch, getCompositionWarnings, selectHero, tickGame, tileVisible, visibleEnemies } from './shared/simulation';
 
 type Language = 'tr' | 'en';
 type Screen = 'home' | 'match';
@@ -15,6 +15,7 @@ type LiveInput = PlayerInput & {
   touchSkill1?: boolean;
   touchSkill2?: boolean;
   touchUltimate?: boolean;
+  touchSkillCancel?: boolean;
 };
 
 const copy = {
@@ -29,6 +30,12 @@ const copy = {
     move: 'HAREKET', fire: 'ATEŞ', skill1: 'YETENEK 1', skill2: 'YETENEK 2', ultimate: 'ULTİ',
     division: 'VOLTA TAKTİK BİRİMİ', selection: 'OYUNCU', map: 'ÇARŞI', siteA: 'FISKIYE', siteB: 'SAAT',
     cleanSight: 'GÖRÜŞ HATTI TEMİZ', visible: 'HEDEF GÖRÜNÜYOR', magazine: 'ŞARJÖR',
+    easyDifficulty: 'KOLAY', normalDifficulty: 'NORMAL', hardDifficulty: 'ZOR',
+    easyTag: 'KOLAY', draft: 'KAHRAMAN SEÇİMİ', lockPick: 'SEÇİMİ ONAYLA',
+    suggestions: 'TAKIM ÖNERİLERİ', composition: 'TAKIM DENGESİ', noWarnings: 'DENGELİ TAKIM',
+    warningSupport: 'Destek eksik', warningVision: 'Bilgi/görüş eksik', warningFrontline: 'Ön hat eksik',
+    normal: 'Normal', hard: 'Zor', difficulty: 'BOT ZORLUĞU',
+    cancel: 'İPTAL',
     footer: 'ÇEVRİMDIŞI OYUN · HESAP GEREKMEZ',
   },
   en: {
@@ -42,6 +49,12 @@ const copy = {
     move: 'MOVE', fire: 'FIRE', skill1: 'SKILL 1', skill2: 'SKILL 2', ultimate: 'ULT',
     division: 'VOLTA TACTICAL DIVISION', selection: 'PLAYER', map: 'MARKET', siteA: 'FOUNTAIN', siteB: 'CLOCK',
     cleanSight: 'NO TARGETS IN SIGHT', visible: 'TARGETS IN SIGHT', magazine: 'MAGAZINE',
+    easyDifficulty: 'EASY', normalDifficulty: 'NORMAL', hardDifficulty: 'HARD',
+    easyTag: 'EASY', draft: 'HERO SELECT', lockPick: 'LOCK PICK',
+    suggestions: 'TEAM SUGGESTIONS', composition: 'TEAM BALANCE', noWarnings: 'BALANCED TEAM',
+    warningSupport: 'Missing support', warningVision: 'Missing scouting/control', warningFrontline: 'Missing frontline',
+    normal: 'Normal', hard: 'Hard', difficulty: 'BOT DIFFICULTY',
+    cancel: 'CANCEL',
     footer: 'OFFLINE PLAY · NO ACCOUNT REQUIRED',
   },
 } as const;
@@ -49,15 +62,22 @@ const copy = {
 const heroCopy: Record<Hero, { title: string; role: Record<Language, string>; kit: Record<Language, string>; color: string }> = {
   KOR: { title: 'KOR', role: { tr: 'Öncü · Kolay', en: 'Entry · Easy' }, kit: { tr: 'Hızlı atılma · Kör edici flaş', en: 'Quick dash · Blinding flash' }, color: '#ff7a1a' },
   SIS: { title: 'SIS', role: { tr: 'Duman kontrolü', en: 'Smoke control' }, kit: { tr: 'Görüş kapatan duman · Toksik alan', en: 'Vision-blocking smoke · Toxic zone' }, color: '#8a4fd8' },
+  ATMACA: { title: 'ATMACA', role: { tr: 'Gözcü · Keskin nişancı', en: 'Scout · Marksman' }, kit: { tr: 'Tarama oku · Sersemleten şok oku', en: 'Reveal arrow · Stun shock arrow' }, color: '#e6b84d' },
   KILIT: { title: 'KILIT', role: { tr: 'Savunma · Kolay', en: 'Sentinel · Easy' }, kit: { tr: 'Tuzak teli · Geçici bariyer', en: 'Trap wire · Temporary barrier' }, color: '#4f7fa8' },
+  DEMIR: { title: 'DEMIR', role: { tr: 'Tank · Kolay', en: 'Tank · Easy' }, kit: { tr: 'Ön kalkan · Omuz hücumu', en: 'Front shield · Shoulder charge' }, color: '#bf6656' },
+  UMAY: { title: 'UMAY', role: { tr: 'Destek · Kolay', en: 'Support · Easy' }, kit: { tr: 'Şifa çemberi · Takım diriltme', en: 'Healing circle · Team revive' }, color: '#67c9a5' },
+  VEGA: { title: 'VEGA', role: { tr: 'Keskin nişancı', en: 'Sniper' }, kit: { tr: 'Şarjlı tüfek · Buz mayını', en: 'Charged rifle · Frost mine' }, color: '#69a6dc' },
+  BORA: { title: 'BORA', role: { tr: 'Büyücü', en: 'Mage' }, kit: { tr: 'Yıldırım çizgisi · Girdap', en: 'Lightning line · Vortex' }, color: '#bd83eb' },
 };
 
 const emptyInput = (): LiveInput => ({ moveX: 0, moveY: 0, touchMoveX: 0, touchMoveY: 0, aimX: 15.5, aimY: 10.5 });
 const tileSize = 32;
 const mapWidth = MARKET_MAP[0]!.length;
+const heroes = Object.keys(BALANCE.heroes) as Hero[];
 export default function App() {
   const [screen, setScreen] = useState<Screen>('home');
   const [hero, setHero] = useState<Hero>('KOR');
+  const [botDifficulty, setBotDifficulty] = useState<BotDifficulty>('easy');
   const [language, setLanguage] = useState<Language>('tr');
   const [revision, setRevision] = useState(0);
   const [gameLoading, setGameLoading] = useState(false);
@@ -70,9 +90,15 @@ export default function App() {
   const text = copy[language];
   const state = stateRef.current;
   const player = state?.players.find(actor => actor.human);
+  const compositionWarnings = player && state
+    ? getCompositionWarnings(state.players.filter(actor => actor.team === player.team).map(actor => actor.hero))
+    : [];
+  const warningLabels: Record<string, string> = {
+    support: text.warningSupport, vision: text.warningVision, frontline: text.warningFrontline,
+  };
 
   function startMatch(): void {
-    stateRef.current = createMatch(hero);
+    stateRef.current = createMatch(hero, Date.now(), botDifficulty);
     inputRef.current = emptyInput();
     setScreen('match');
     setRevision(value => value + 1);
@@ -83,6 +109,13 @@ export default function App() {
     const interval = window.setInterval(() => {
       if (stateRef.current) {
         tickGame(stateRef.current, inputRef.current);
+        inputRef.current.skill1 = false;
+        inputRef.current.skill2 = false;
+        inputRef.current.ultimate = false;
+        inputRef.current.skillCancel = false;
+        inputRef.current.touchSkill1 = false;
+        inputRef.current.touchSkill2 = false;
+        inputRef.current.touchSkillCancel = false;
         setRevision(value => value + 1);
       }
       inputRef.current.echo = undefined;
@@ -124,21 +157,26 @@ export default function App() {
     };
   }, [screen, language]);
 
-  function hold(key: 'fire' | 'interact' | 'reload' | 'skill1' | 'skill2' | 'ultimate', active: boolean): void {
+  function hold(key: 'fire' | 'interact' | 'reload' | 'skill1' | 'skill2' | 'ultimate' | 'cancel', active: boolean): void {
     switch (key) {
       case 'fire': inputRef.current.touchFire = active; break;
       case 'interact': inputRef.current.touchInteract = active; break;
       case 'reload': inputRef.current.touchReload = active; break;
-      case 'skill1': inputRef.current.touchSkill1 = active; break;
-      case 'skill2': inputRef.current.touchSkill2 = active; break;
+      case 'skill1': if (!active) inputRef.current.skill1 = true; break;
+      case 'skill2': if (!active) inputRef.current.skill2 = true; break;
       case 'ultimate': inputRef.current.touchUltimate = active; break;
+      case 'cancel': inputRef.current.touchSkillCancel = active; break;
     }
   }
 
-  function setTouchAction(event: React.PointerEvent<HTMLButtonElement>, key: 'fire' | 'interact' | 'reload' | 'skill1' | 'skill2' | 'ultimate', active: boolean): void {
+  function setTouchAction(event: React.PointerEvent<HTMLButtonElement>, key: 'fire' | 'interact' | 'reload' | 'skill1' | 'skill2' | 'ultimate' | 'cancel', active: boolean): void {
     event.preventDefault();
     event.stopPropagation();
     if (active) event.currentTarget.setPointerCapture(event.pointerId);
+    if (!active && event.type === 'pointercancel' && (key === 'skill1' || key === 'skill2' || key === 'ultimate')) {
+      inputRef.current.skillCancel = true;
+      return;
+    }
     hold(key, active);
   }
 
@@ -193,10 +231,10 @@ export default function App() {
         <section className="selection-panel">
           <div className="section-head">
             <div><span className="section-kicker">01 — {text.selection}</span><h2>{text.select}</h2></div>
-            <span className="selection-count">01 <b>/</b> 03</span>
+            <span className="selection-count">01 <b>/</b> 08</span>
           </div>
           <div className="hero-cards">
-            {(['KOR', 'SIS', 'KILIT'] as Hero[]).map((item, index) => (
+            {heroes.map((item, index) => (
               <button key={item} className={`hero-card ${hero === item ? 'selected' : ''}`} style={{ '--hero-color': heroCopy[item].color } as React.CSSProperties} onClick={() => setHero(item)}>
                 <div className={`hero-art hero-art-${item.toLowerCase()}`}>
                   <div className="hero-halo" />
@@ -205,12 +243,21 @@ export default function App() {
                 </div>
                 <div className="hero-info"><div><h3>{heroCopy[item].title}</h3><span>{heroCopy[item].role[language]}</span></div><span className="pick-mark">{hero === item ? '✓' : '+'}</span></div>
                 <p>{heroCopy[item].kit[language]}</p>
+                {BALANCE.heroes[item].easy && <span className="easy-tag">{text.easyTag}</span>}
                 {hero === item && <span className="chosen-label">{text.chosen}</span>}
               </button>
             ))}
           </div>
+          <div className="composition-suggestions"><b>{text.suggestions}</b>{Object.entries(BALANCE.compositions).map(([name, lineup]) =>
+            <span key={name}>{name}: {lineup.join(' + ')}</span>)}</div>
           <div className="launch-row">
-            <div className="match-details"><span className="detail-icon">3×3</span><div><b>CORE RUSH</b><small>{text.offline} · 5 BOT</small></div></div>
+            <div className="match-details"><span className="detail-icon">3×3</span><div><b>CORE RUSH</b><small>{text.offline} · 5 BOT</small>
+              <div className="difficulty-select" role="group" aria-label={text.difficulty}>
+                {(['easy', 'normal', 'hard'] as const).map(level => <button key={level} className={botDifficulty === level ? 'active' : ''} aria-pressed={botDifficulty === level} onClick={() => setBotDifficulty(level)}>
+                  {level === 'easy' ? text.easyDifficulty : level === 'normal' ? text.normalDifficulty : text.hardDifficulty}
+                </button>)}
+              </div>
+            </div></div>
             <button className="primary-button" onClick={startMatch}><span>{text.start}</span><span className="button-arrow">↗</span></button>
           </div>
         </section>
@@ -251,7 +298,7 @@ export default function App() {
         <button className="exit-button" onClick={() => setScreen('home')} aria-label={text.back}>←</button>
         <div className="match-brand"><b>VOLTA<span>·</span>CORE</b><small>{text.offline}</small></div>
         <div className="round-score"><div><span className="team-dot sun-dot" />{state.score.sun}</div><span className="score-separator">:</span><div>{state.score.moon}<span className="team-dot moon-dot" /></div><small>{text.round} {state.round}/5</small></div>
-        <div className="round-clock"><span>{minutes}:{seconds}</span><small>{state.phase === 'preparation' ? text.preparation : side}</small></div>
+        <div className="round-clock"><span>{state.phase === 'hero-select' ? `${Math.ceil(state.phaseTime)}s` : `${minutes}:${seconds}`}</span><small>{state.phase === 'hero-select' ? text.draft : state.phase === 'preparation' ? text.preparation : side}</small></div>
         <div className="objective-chip"><small>{text.objective}</small><b>{objective}</b><span className="objective-pip" /></div>
       </header>
 
@@ -280,6 +327,25 @@ export default function App() {
 
       {state.phase === 'preparation' && <div className="phase-toast"><span>{text.preparation}</span><b>{Math.ceil(state.phaseTime)}s</b></div>}
       {state.phase === 'round-result' && <div className="phase-toast round-toast"><span>{text.round} {state.round} · {state.roundWinner === player.team ? text.victory : text.defeat}</span><b>+</b></div>}
+      {state.phase === 'hero-select' && <div className="draft-overlay">
+        <section className="draft-card" aria-label={text.draft}>
+          <header><div><small>{text.draft} · {text.map}</small><h2>{text.select}</h2></div><b>{Math.ceil(state.phaseTime)}s</b></header>
+          <div className="draft-roster">{state.players.filter(actor => actor.team === player.team).map(actor =>
+            <span key={actor.id} className={actor.human ? 'human-pick' : ''}>{actor.hero}{actor.human ? '' : ` · ${text.bot}`}</span>)}</div>
+          <div className="draft-heroes">{heroes.map(item => <button key={item} className={player.hero === item ? 'selected' : ''} style={{ '--hero-color': heroCopy[item].color } as React.CSSProperties}
+            onClick={() => { if (selectHero(state, item)) { setHero(item); setRevision(value => value + 1); } }}>
+            <b>{item}</b><small>{heroCopy[item].role[language]}</small>
+          </button>)}</div>
+          <div className="draft-composition"><b>{text.composition}</b>
+            {compositionWarnings.length === 0
+              ? <span className="balanced-composition">{text.noWarnings}</span>
+              : compositionWarnings.map(warning => <span key={warning}>{warningLabels[warning]}</span>)}
+          </div>
+          <div className="draft-suggestions"><b>{text.suggestions}</b>{Object.entries(BALANCE.compositions).map(([name, lineup]) =>
+            <span key={name}>{name}: {lineup.join(' + ')}</span>)}</div>
+          <button className="primary-button draft-confirm" onClick={() => { confirmHeroSelection(state); setRevision(value => value + 1); }}>{text.lockPick}<span className="button-arrow">✓</span></button>
+        </section>
+      </div>}
 
       <section className="player-hud">
         <div className="player-avatar" style={{ '--hero-color': heroCopy[player.hero].color } as React.CSSProperties}>{player.hero.slice(0, 1)}<span>01</span></div>
@@ -299,6 +365,7 @@ export default function App() {
           <button className="action-button skill-button" onPointerDown={event => setTouchAction(event, 'skill2', true)} onPointerUp={event => setTouchAction(event, 'skill2', false)} onPointerCancel={event => setTouchAction(event, 'skill2', false)}>{text.skill2}<small>2</small></button>
           <button className="action-button reload-button" onPointerDown={event => setTouchAction(event, 'reload', true)} onPointerUp={event => setTouchAction(event, 'reload', false)} onPointerCancel={event => setTouchAction(event, 'reload', false)}>{text.reload}<small>R</small></button>
           <button className="action-button ultimate-button" onPointerDown={event => setTouchAction(event, 'ultimate', true)} onPointerUp={event => setTouchAction(event, 'ultimate', false)} onPointerCancel={event => setTouchAction(event, 'ultimate', false)}>{text.ultimate}<small>Q</small></button>
+          <button className="action-button cancel-button" onPointerDown={event => setTouchAction(event, 'cancel', true)} onPointerUp={event => setTouchAction(event, 'cancel', false)} onPointerCancel={event => setTouchAction(event, 'cancel', false)}>{text.cancel}<small>×</small></button>
           <button className="action-button fire-button" onPointerDown={event => setTouchAction(event, 'fire', true)} onPointerUp={event => setTouchAction(event, 'fire', false)} onPointerCancel={event => setTouchAction(event, 'fire', false)}>{text.fire}<small>◎</small></button>
         </div>
       </div>

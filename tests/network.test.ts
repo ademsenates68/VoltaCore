@@ -6,6 +6,7 @@ import type { ServerMessage } from '../src/shared/network';
 
 class TestPeer {
   readonly socket: WebSocket;
+  readonly uid: string;
   private messages: ServerMessage[] = [];
   private readonly waiters: Array<{
     type: ServerMessage['type'];
@@ -14,7 +15,8 @@ class TestPeer {
     timer: ReturnType<typeof setTimeout>;
   }> = [];
 
-  constructor(url: string) {
+  constructor(url: string, uid: string) {
+    this.uid = uid;
     this.socket = new WebSocket(url);
     this.socket.on('message', data => {
       const message = JSON.parse(data.toString()) as ServerMessage;
@@ -28,7 +30,7 @@ class TestPeer {
     });
   }
 
-  async ready(): Promise<void> {
+  async ready(authenticate = true): Promise<void> {
     if (this.socket.readyState !== WebSocket.OPEN) {
       await new Promise<void>((resolve, reject) => {
         this.socket.once('open', resolve);
@@ -36,6 +38,10 @@ class TestPeer {
       });
     }
     await this.next('hello');
+    if (authenticate) {
+      this.send({ type: 'identity.connect', idToken: `test:${this.uid}`, hero: 'KOR' });
+      await this.next('identity.ready');
+    }
   }
 
   send(message: object): void {
@@ -70,9 +76,11 @@ let server: AuthoritativeGameServer;
 let url: string;
 let clock: number;
 let peers: TestPeer[];
+let peerSequence: number;
+let partyRecords: Map<string, { id: string; leaderUid: string; memberUids: string[] }>;
 
 async function connectPeer(): Promise<TestPeer> {
-  const peer = new TestPeer(url);
+  const peer = new TestPeer(url, `test-user-${++peerSequence}`);
   peers.push(peer);
   await peer.ready();
   return peer;
@@ -81,9 +89,15 @@ async function connectPeer(): Promise<TestPeer> {
 beforeEach(async () => {
   clock = Date.now();
   peers = [];
+  peerSequence = 0;
+  partyRecords = new Map();
   server = createGameServer({
     host: '127.0.0.1', port: 0, autoTick: false, now: () => clock,
     lobbyWaitMs: 100, reconnectGraceMs: 1000, afkTakeoverMs: 1000,
+    authenticateOnlineUser: async idToken => idToken.startsWith('test:')
+      ? { uid: idToken.slice(5), nickname: idToken.slice(5) } : undefined,
+    loadParty: async partyId => partyRecords.get(partyId),
+    persistHistory: async () => {},
   });
   const address = await server.listen();
   url = `ws://127.0.0.1:${address.port}/ws`;
@@ -98,12 +112,12 @@ describe('authoritative online play', () => {
   it('creates a real two-client room and rejects malformed, replayed, and gapped inputs', async () => {
     const owner = await connectPeer();
     const guest = await connectPeer();
-    owner.send({ type: 'room.create', name: 'Owner', hero: 'KOR' });
+    owner.send({ type: 'room.create', hero: 'KOR' });
     const ownerJoined = await owner.next('room.joined') as Extract<ServerMessage, { type: 'room.joined' }>;
     expect(ownerJoined.roomCode).toMatch(/^\d{6}$/);
     const roomCode = ownerJoined.roomCode;
     if (!roomCode) throw new Error('custom room did not return its code');
-    guest.send({ type: 'room.join', name: 'Guest', hero: 'SIS', roomCode });
+    guest.send({ type: 'room.join', hero: 'SIS', roomCode });
     const guestJoined = await guest.next('room.joined') as Extract<ServerMessage, { type: 'room.joined' }>;
     expect(guestJoined.sessionToken).toBeTruthy();
 
@@ -152,7 +166,7 @@ describe('authoritative online play', () => {
 
   it('fills the casual queue with explicitly labeled bots after its wait', async () => {
     const peer = await connectPeer();
-    peer.send({ type: 'queue.join', name: 'Queue', hero: 'KOR' });
+    peer.send({ type: 'queue.join', hero: 'KOR' });
     await peer.next('room.joined');
     clock += 101;
     server.advanceForTest();
@@ -168,9 +182,9 @@ describe('authoritative online play', () => {
   it('reclaims a disconnected slot within the grace period and takes over on idle AFK', async () => {
     const owner = await connectPeer();
     const guest = await connectPeer();
-    owner.send({ type: 'room.create', name: 'Owner', hero: 'KOR' });
+    owner.send({ type: 'room.create', hero: 'KOR' });
     const ownerJoined = await owner.next('room.joined') as Extract<ServerMessage, { type: 'room.joined' }>;
-    guest.send({ type: 'room.join', name: 'Guest', hero: 'SIS', roomCode: ownerJoined.roomCode });
+    guest.send({ type: 'room.join', hero: 'SIS', roomCode: ownerJoined.roomCode });
     const guestJoined = await guest.next('room.joined') as Extract<ServerMessage, { type: 'room.joined' }>;
     owner.send({ type: 'room.start' });
     const [ownerStart, guestStart] = await Promise.all([
@@ -179,7 +193,9 @@ describe('authoritative online play', () => {
     ]);
 
     await guest.close();
-    const resumed = await connectPeer();
+    const resumed = new TestPeer(url, guest.uid);
+    peers.push(resumed);
+    await resumed.ready();
     resumed.send({ type: 'session.resume', token: guestJoined.sessionToken });
     const resumeMessage = await resumed.next('session.resumed') as Extract<ServerMessage, { type: 'session.resumed' }>;
     expect(resumeMessage.playerId).toBe(guestStart.playerId);
@@ -211,6 +227,37 @@ describe('authoritative online play', () => {
       message.state.players.find(player => player.id === guestStart.playerId)?.isBot === true);
     expect(afkSnapshot.type).toBe('snapshot');
     expect(ownerStart.playerId).not.toBe(guestStart.playerId);
+  });
+
+  it('rejects unauthenticated room actions', async () => {
+    const peer = new TestPeer(url, 'unauthenticated-user');
+    peers.push(peer);
+    await peer.ready(false);
+    peer.send({ type: 'room.create', hero: 'KOR' });
+    expect((await peer.next('error') as Extract<ServerMessage, { type: 'error' }>).code).toBe('not_authenticated');
+  });
+
+  it('queues a verified party together on one team', async () => {
+    const leader = await connectPeer();
+    const friend = await connectPeer();
+    partyRecords.set('party-123', {
+      id: 'party-123', leaderUid: leader.uid, memberUids: [leader.uid, friend.uid],
+    });
+    leader.send({ type: 'party.queue', partyId: 'party-123' });
+    const joined = await Promise.all([
+      leader.next('room.joined') as Promise<Extract<ServerMessage, { type: 'room.joined' }>>,
+      friend.next('room.joined') as Promise<Extract<ServerMessage, { type: 'room.joined' }>>,
+    ]);
+    expect(joined).toHaveLength(2);
+    clock += 101;
+    server.advanceForTest();
+    const [leaderStart, friendStart] = await Promise.all([
+      leader.next('match.start') as Promise<Extract<ServerMessage, { type: 'match.start' }>>,
+      friend.next('match.start') as Promise<Extract<ServerMessage, { type: 'match.start' }>>,
+    ]);
+    const leaderTeam = leaderStart.state.players.find(player => player.id === leaderStart.playerId)!.team;
+    const friendTeam = friendStart.state.players.find(player => player.id === friendStart.playerId)!.team;
+    expect(friendTeam).toBe(leaderTeam);
   });
 });
 

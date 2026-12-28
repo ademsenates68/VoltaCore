@@ -26,12 +26,19 @@ interface OnlineClientCallbacks {
   onState: (state: MatchState) => void;
 }
 
+export interface OnlineIdentity {
+  idToken: string;
+  hero: Hero;
+}
+
+type OnlineIdentityProvider = () => Promise<OnlineIdentity>;
+
 function validServerMessage(value: unknown): value is ServerMessage {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const message = value as Record<string, unknown>;
   return message.version === NETWORK_PROTOCOL_VERSION &&
     typeof message.type === 'string' &&
-    ['hello', 'room.joined', 'lobby.update', 'match.start', 'snapshot', 'session.resumed', 'error'].includes(message.type);
+    ['hello', 'identity.ready', 'room.joined', 'lobby.update', 'match.start', 'snapshot', 'session.resumed', 'error'].includes(message.type);
 }
 
 function copyInput(input: PlayerInput): PlayerInput {
@@ -47,11 +54,13 @@ function copyInput(input: PlayerInput): PlayerInput {
 export class OnlineGameClient {
   private readonly url: string;
   private readonly callbacks: OnlineClientCallbacks;
+  private readonly identityProvider: OnlineIdentityProvider;
   private socket?: WebSocket;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private connectTimer?: ReturnType<typeof setTimeout>;
   private stopped = false;
   private hasJoined = false;
+  private identityReady = false;
   private retryCount = 0;
   private sequence = 0;
   private clockOffset = 0;
@@ -61,27 +70,30 @@ export class OnlineGameClient {
   private snapshots: SnapshotFrame[] = [];
   private predictedState?: MatchState;
 
-  constructor(url: string, callbacks: OnlineClientCallbacks) {
+  constructor(url: string, identityProvider: OnlineIdentityProvider, callbacks: OnlineClientCallbacks) {
     this.url = url;
+    this.identityProvider = identityProvider;
     this.callbacks = callbacks;
   }
 
   async connect(): Promise<void> {
+    if (this.identityReady && this.socket?.readyState === WebSocket.OPEN) return;
     await this.openSocket(false);
   }
 
-  createRoom(name: string, hero: Hero): void {
-    this.send({ type: 'room.create', name, hero });
+  createRoom(hero: Hero): void {
+    this.send({ type: 'room.create', hero });
   }
 
-  joinRoom(roomCode: string, name: string, hero: Hero): void {
-    this.send({ type: 'room.join', roomCode, name, hero });
+  joinRoom(roomCode: string, hero: Hero): void {
+    this.send({ type: 'room.join', roomCode, hero });
   }
 
-  joinCasual(name: string, hero: Hero): void {
-    this.send({ type: 'queue.join', name, hero });
+  joinCasual(hero: Hero): void {
+    this.send({ type: 'queue.join', hero });
   }
 
+  queueParty(partyId: string): void { this.send({ type: 'party.queue', partyId }); }
   startRoom(): void { this.send({ type: 'room.start' }); }
   leave(): void {
     if (this.socket?.readyState === WebSocket.OPEN) this.send({ type: 'room.leave' });
@@ -148,7 +160,7 @@ export class OnlineGameClient {
   }
 
   get connected(): boolean {
-    return this.socket?.readyState === WebSocket.OPEN;
+    return this.identityReady && this.socket?.readyState === WebSocket.OPEN;
   }
 
   private async openSocket(resume: boolean): Promise<void> {
@@ -173,15 +185,28 @@ export class OnlineGameClient {
         const message = raw;
         if (message.type === 'hello') {
           this.clockOffset = message.serverTime - Date.now();
+          void this.identityProvider().then(identity =>
+            this.send({ type: 'identity.connect', idToken: identity.idToken, hero: identity.hero }))
+            .catch(error => {
+              if (settled) return;
+              settled = true;
+              if (this.connectTimer) clearTimeout(this.connectTimer);
+              socket.close();
+              reject(error);
+            });
+        } else if (message.type === 'identity.ready') {
+          this.identityReady = true;
           this.callbacks.onStatus('connected');
-          if (resume && this.sessionToken) {
-            this.send({ type: 'session.resume', token: this.sessionToken });
-          }
+          if (resume && this.sessionToken) this.send({ type: 'session.resume', token: this.sessionToken });
           if (!settled) {
             settled = true;
             if (this.connectTimer) clearTimeout(this.connectTimer);
             resolve();
           }
+        } else if (message.type === 'error' && !settled) {
+          settled = true;
+          if (this.connectTimer) clearTimeout(this.connectTimer);
+          reject(new Error(message.code));
         } else if (message.type === 'room.joined') {
           this.sessionToken = message.sessionToken;
           this.playerId = message.playerId || this.playerId;
@@ -199,6 +224,7 @@ export class OnlineGameClient {
         this.callbacks.onMessage(message);
       });
       socket.addEventListener('close', () => {
+        this.identityReady = false;
         if (!settled && !opened) {
           settled = true;
           if (this.connectTimer) clearTimeout(this.connectTimer);

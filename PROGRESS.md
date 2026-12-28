@@ -2,7 +2,7 @@
 
 ## Current scope
 
-Stages 1–3 from `GAME_SPEC.md` are implemented and locally verified. Do not begin Stage 4 before the Stage 3 gate is accepted.
+Stages 1–4 from `GAME_SPEC.md` are implemented; Stage 4's emulator gate is locally verified. No Stage 5 work has started. Firebase production configuration, Google OAuth, legal review, and the Stage 1 phone play-test remain manual items.
 
 ## Stage 1 — Offline 3v3 bot match
 
@@ -104,3 +104,33 @@ Status: implemented and locally verified. The automated and two-browser match ga
 - Online rooms and match state are in-memory on one server instance; restarting it ends active rooms. Public deployment needs HTTPS/WSS via a TLS-terminating proxy.
 - The delayed-input test does not simulate packet loss or a public-WAN connection; the browser match used localhost. These are not represented as verified.
 - Physical phone testing remains unperformed, as recorded under Stage 1.
+
+## Stage 4 — Accounts, social, and safety
+
+Status: implemented; the required local emulator gate passed. No live Firebase project or provider credentials are configured, so production authentication and deployment remain disabled.
+
+### Evidence recorded
+
+- Added Firebase Anonymous and Google sign-in flows, policy/age confirmation, atomic case-insensitive nickname claims, profile and match-history summaries, friend-code/nickname search and requests, three-person parties, single-use 20-minute hashed invitations, leader casual queue, reason-coded reports, block/mute controls, bilingual privacy/terms, and in-app account deletion.
+- Firebase web identifiers in `.env.example` are blank and both provider flags default false. The default browser smoke test showed only the offline match flow; there was no online entry without Firebase configuration.
+- Trusted callable Functions own profile/social/deletion writes. Firestore rules deny all client writes, including profile, history, friendship, party, report, results, rewards, and inventory data. The README documents the data model, rate limits (search 20/min, friend request 10/min, party invite 5/min, report 5/min), server trust boundary, deployment steps, and retention/legal limits.
+- The WebSocket identity verifier now requires both an accepted policy version and a server-read nickname; account mutations other than initialization, policy acceptance, summary, and deletion also require consent. An emulator integration case verifies these restrictions.
+- `npm run test:firebase` — passed on isolated Auth, Firestore, and Functions emulators (`demo-volta-core`): 2 files, 4 tests. Coverage includes profile/friend authorization, prohibited client writes, nickname uniqueness, friend/party/invite flows, server identity, moderation controls, and account deletion verified against Auth and Firestore.
+- `npm test -- --run` — passed (38 passed; 4 emulator-only tests skipped when emulators are not started).
+- `npm run typecheck`, `npm run build`, and `npm run build:functions` — passed. Vite retains the Phaser chunk advisory (1,208.43 kB minified, 332.40 kB gzip).
+- `npm audit --omit=dev` and `npm audit --prefix functions` — 0 vulnerabilities. The root development dependency audit reports 7 moderate advisories in Firebase CLI tooling.
+
+### Stage 4 gate checklist
+
+- [x] Without configured Firebase/auth, account and online entry remain closed; no fake authentication or online identities are provided.
+- [x] Profile/friend access controls and denial of client writes to profile, history, results, RP/Coins-related, reward, and inventory data pass Firestore emulator tests.
+- [x] Backend account deletion removes the Firebase Auth identity and associated profile/social/history data in the emulator test.
+- [x] Account operations and direct game-server identity require accepted policies; the game server obtains the nickname from the trusted profile.
+
+### Known limitations and manual checks
+
+- Guest authentication was exercised against the Auth emulator; Google OAuth has not been tested against a real provider because there is no project configuration. No production Firebase deployment or real credentials were added.
+- Firebase CLI 16 requires Node.js 22+ and JDK 25+ for emulator commands. The emulator suite passed with the available Node 26 host; Functions are configured for Node 20, so a Node 20 production-runtime deployment check remains outstanding.
+- Age is a self-attestation; nickname moderation is limited to format/reserved-name checks. Mute prevents party invitations only; there is no voice or free-text chat. Reports have no staff moderation console.
+- The in-app deletion path is tested, but no public web deletion endpoint, production backup-retention policy, OAuth-domain configuration, or legal review exists yet.
+- Physical phone play-testing remains unperformed as recorded under Stage 1.

@@ -16,9 +16,11 @@ export const NETWORK_RULES = {
 } as const;
 
 export type ClientMessage =
-  | { version: 1; type: 'room.create'; name: string; hero: Hero }
-  | { version: 1; type: 'room.join'; roomCode: string; name: string; hero: Hero }
-  | { version: 1; type: 'queue.join'; name: string; hero: Hero }
+  | { version: 1; type: 'identity.connect'; idToken: string; hero: Hero }
+  | { version: 1; type: 'room.create'; hero: Hero }
+  | { version: 1; type: 'room.join'; roomCode: string; hero: Hero }
+  | { version: 1; type: 'queue.join'; hero: Hero }
+  | { version: 1; type: 'party.queue'; partyId: string }
   | { version: 1; type: 'queue.leave' }
   | { version: 1; type: 'room.start' }
   | { version: 1; type: 'room.leave' }
@@ -43,6 +45,7 @@ export interface LobbyPlayer {
 
 export type ServerMessage =
   | { version: 1; type: 'hello'; serverTime: number; tickRate: number; snapshotRate: number }
+  | { version: 1; type: 'identity.ready'; nickname: string }
   | { version: 1; type: 'room.joined'; playerId: string; sessionToken: string; roomCode?: string; mode: LobbyMode; owner: boolean }
   | { version: 1; type: 'lobby.update'; mode: LobbyMode; roomCode?: string; owner: boolean; playerCount: number; roster: LobbyPlayer[]; waitMs: number }
   | { version: 1; type: 'match.start'; playerId: string; roomCode?: string; state: MatchState }

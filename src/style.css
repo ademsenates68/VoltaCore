@@ -88,6 +88,39 @@ button { color: inherit; font: inherit; cursor: pointer; }
 .secondary-button:disabled, .primary-button:disabled { opacity: .45; cursor: not-allowed; transform: none; }
 .network-status { margin: 0; color: var(--gold); font-size: 9px; font-weight: 800; letter-spacing: .1em; }
 .network-error { margin: 0; color: #ff9a87; font-size: 10px; }
+.home-header-actions, .home-legal-links, .account-actions { display: flex; align-items: center; gap: 12px; }
+.home-legal-links .text-button { margin: 0; }
+.account-shell { overflow-y: auto; }
+.account-intro { margin-top: 18px; }
+.account-intro h1 { font-size: clamp(42px, 6vw, 68px); }
+.account-panel { width: min(720px, 100%); max-height: calc(100vh - 180px); overflow-y: auto; }
+.account-panel h2, .account-section h3 { margin: 0; color: var(--gold); font: 800 16px 'Barlow Condensed', sans-serif; letter-spacing: .1em; }
+.account-panel h3 { margin-top: 14px; color: #c4ccd6; font-size: 12px; }
+.account-section { display: grid; gap: 10px; padding-top: 14px; border-top: 1px solid rgba(159,176,195,.12); }
+.account-profile { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 7px 14px; padding: 11px; border-radius: 6px; background: rgba(255,255,255,.035); font-size: 11px; }
+.account-profile > span { color: #aeb8c6; }.account-profile strong { color: var(--gold); letter-spacing: .12em; }
+.account-check { display: flex; align-items: flex-start; gap: 9px; color: #c4ccd6; font-size: 11px; line-height: 1.5; }
+.account-check input { flex: 0 0 auto; margin-top: 2px; accent-color: var(--gold); }
+.account-field { display: grid; gap: 6px; color: #9ba6b5; font-size: 9px; font-weight: 800; letter-spacing: .1em; }
+.account-field input, .account-field select, .account-search input, .account-delete-confirm, .account-invite-link { min-width: 0; padding: 10px 11px; border: 1px solid #455163; border-radius: 6px; outline: none; background: #111a27; color: #f1f3f6; font-size: 11px; }
+.account-field input:focus, .account-search input:focus, .account-delete-confirm:focus { border-color: var(--gold); }
+.account-note { margin: 0; color: #9ba6b5; font-size: 10px; line-height: 1.55; }
+.account-status { margin: 0; color: #9ce2b0; font-size: 10px; }
+.account-search { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.account-list-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px; border-radius: 5px; background: rgba(255,255,255,.035); font-size: 10px; }
+.account-list-row > b { margin-right: auto; }.account-list-row > span, .account-list-row > small { color: #aeb8c6; }
+.account-list-row .secondary-button, .account-panel > .secondary-button, .account-section > .secondary-button { padding: 8px 10px; font-size: 8px; }
+.account-friend { display: grid; gap: 5px; padding: 7px 0; border-bottom: 1px solid rgba(159,176,195,.08); }
+.inline-link { padding: 2px 0; border: 0; background: transparent; color: #b9c5d3; font-size: 9px; font-weight: 800; letter-spacing: .08em; }
+.inline-link:hover { color: var(--gold); }
+.danger-button { padding: 10px 12px; border: 1px solid #a24f4f; border-radius: 6px; background: #4c242a; color: #ffd8d5; font-size: 9px; font-weight: 900; letter-spacing: .08em; }
+.danger-button:disabled { opacity: .45; cursor: not-allowed; }
+.account-invite-link { width: 100%; color: var(--gold); }
+.account-panel .network-error { overflow-wrap: anywhere; }
+.legal-intro { margin-top: 34px; }
+.legal-intro h1 { font-size: clamp(42px, 7vw, 76px); }
+.legal-panel { width: min(820px, 100%); max-height: calc(100vh - 190px); overflow-y: auto; }
+.legal-panel p { margin: 0; color: #c4ccd6; font-size: 12px; line-height: 1.7; }
 .room-code-display { display: grid; justify-items: center; gap: 4px; padding: 12px; border: 1px dashed rgba(255,200,61,.45); border-radius: 7px; }
 .room-code-display small { color: #9ba6b5; font-size: 8px; font-weight: 800; letter-spacing: .12em; }
 .room-code-display strong { color: var(--gold); font: 800 32px 'Barlow Condensed', sans-serif; letter-spacing: .28em; }
@@ -182,6 +215,11 @@ button { color: inherit; font: inherit; cursor: pointer; }
 }
 @media (max-width: 700px) {
   .home-shell { min-height: 520px; padding: 18px 17px 14px; }
+  .account-panel, .legal-panel { max-height: calc(100vh - 155px); padding: 16px; }
+  .account-intro { margin-top: 18px; }
+  .home-header-actions { gap: 7px; }
+  .home-legal-links { gap: 8px; }
+  .account-search { grid-template-columns: minmax(0, 1fr); }
   .hero-intro { margin-top: 28px; }
   .hero-intro h1 { font-size: clamp(55px, 15vw, 80px); }
   .hero-intro p { max-width: 270px; font-size: 11px; }

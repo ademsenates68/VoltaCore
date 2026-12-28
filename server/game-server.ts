@@ -18,6 +18,13 @@ import {
 } from '../src/shared/network';
 import type { MatchState, PlayerInput, PlayerState, Team } from '../src/shared/model';
 import {
+  loadPartyForQueue,
+  persistMatchHistory,
+  verifyOnlineIdentity,
+  type PartyForQueue,
+  type VerifiedOnlineIdentity,
+} from './firebase-admin';
+import {
   configurePlayerHero,
   confirmHeroSelection,
   createMatch,
@@ -37,13 +44,18 @@ interface GameServerOptions {
   reconnectGraceMs?: number;
   afkTakeoverMs?: number;
   now?: () => number;
+  authenticateOnlineUser?: (idToken: string) => Promise<VerifiedOnlineIdentity | undefined>;
+  loadParty?: (partyId: string) => Promise<PartyForQueue | undefined>;
+  persistHistory?: typeof persistMatchHistory;
 }
 
 interface Member {
   id: string;
   token: string;
+  uid: string;
   name: string;
   hero: Hero;
+  partyId?: string;
   socket?: WebSocket;
   room?: Room;
   playerId?: string;
@@ -76,6 +88,13 @@ interface Room {
   history: PositionFrame[];
   snapshotAccumulator: number;
   seed: number;
+  historyPersisted?: boolean;
+  historyPersisting?: boolean;
+  historyRetryAt?: number;
+}
+
+interface AuthenticatedSocket extends VerifiedOnlineIdentity {
+  hero: Hero;
 }
 
 interface QueueState {
@@ -130,15 +149,22 @@ function validInput(value: unknown): value is PlayerInput {
 function parseClientMessage(value: unknown): ClientMessage | undefined {
   if (!isRecord(value) || value.version !== NETWORK_PROTOCOL_VERSION || typeof value.type !== 'string') return undefined;
   switch (value.type) {
+    case 'identity.connect':
+      return hasOnlyKeys(value, ['version', 'type', 'idToken', 'hero']) &&
+        validText(value.idToken, 3500) && validHero(value.hero) ? value as ClientMessage : undefined;
     case 'room.create':
-      return hasOnlyKeys(value, ['version', 'type', 'name', 'hero']) && validText(value.name, 48) && validHero(value.hero)
+      return hasOnlyKeys(value, ['version', 'type', 'hero']) && validHero(value.hero)
         ? value as ClientMessage : undefined;
     case 'room.join':
-      return hasOnlyKeys(value, ['version', 'type', 'roomCode', 'name', 'hero']) &&
+      return hasOnlyKeys(value, ['version', 'type', 'roomCode', 'hero']) &&
         typeof value.roomCode === 'string' && /^\d{6}$/.test(value.roomCode) &&
-        validText(value.name, 48) && validHero(value.hero) ? value as ClientMessage : undefined;
+        validHero(value.hero) ? value as ClientMessage : undefined;
     case 'queue.join':
-      return hasOnlyKeys(value, ['version', 'type', 'name', 'hero']) && validText(value.name, 48) && validHero(value.hero)
+      return hasOnlyKeys(value, ['version', 'type', 'hero']) && validHero(value.hero)
+        ? value as ClientMessage : undefined;
+    case 'party.queue':
+      return hasOnlyKeys(value, ['version', 'type', 'partyId']) &&
+        validText(value.partyId, 128) && /^[A-Za-z0-9_-]+$/.test(value.partyId)
         ? value as ClientMessage : undefined;
     case 'queue.leave':
     case 'room.start':
@@ -196,6 +222,8 @@ export class AuthoritativeGameServer {
   private readonly options: Required<GameServerOptions>;
   private readonly rooms = new Map<string, Room>();
   private readonly tokens = new Map<string, Member>();
+  private readonly identities = new Map<WebSocket, AuthenticatedSocket>();
+  private readonly socketsByUid = new Map<string, WebSocket>();
   private readonly sockets = new Set<WebSocket>();
   private readonly socketRateSamples = new Map<WebSocket, number[]>();
   private readonly joinAttempts = new Map<string, number[]>();
@@ -219,6 +247,9 @@ export class AuthoritativeGameServer {
       reconnectGraceMs: options.reconnectGraceMs ?? NETWORK_RULES.reconnectGraceMs,
       afkTakeoverMs: options.afkTakeoverMs ?? NETWORK_RULES.afkTakeoverMs,
       now: options.now ?? Date.now,
+      authenticateOnlineUser: options.authenticateOnlineUser ?? verifyOnlineIdentity,
+      loadParty: options.loadParty ?? loadPartyForQueue,
+      persistHistory: options.persistHistory ?? persistMatchHistory,
     };
   }
 
@@ -232,6 +263,7 @@ export class AuthoritativeGameServer {
           protocol: NETWORK_PROTOCOL_VERSION,
           rooms: this.rooms.size,
           connectedPlayers: this.sockets.size,
+          onlineEnabled: this.identities.size > 0,
         }));
         return;
       }
@@ -262,7 +294,11 @@ export class AuthoritativeGameServer {
         tickRate: NETWORK_RULES.tickRate,
         snapshotRate: NETWORK_RULES.snapshotRate,
       } satisfies ServerMessage));
-      socket.on('message', (data, isBinary) => this.onMessage(socket, request.socket.remoteAddress ?? 'unknown', data, isBinary));
+      socket.on('message', (data, isBinary) => {
+        void this.onMessage(socket, request.socket.remoteAddress ?? 'unknown', data, isBinary).catch(() => {
+          this.error(socket, 'authentication_failed');
+        });
+      });
       socket.on('close', () => this.onClose(socket));
       socket.on('error', () => this.onClose(socket));
     });
@@ -322,7 +358,7 @@ export class AuthoritativeGameServer {
     this.send(socket, { version: NETWORK_PROTOCOL_VERSION, type: 'error', code });
   }
 
-  private onMessage(socket: WebSocket, ip: string, data: RawData, isBinary: boolean): void {
+  private async onMessage(socket: WebSocket, ip: string, data: RawData, isBinary: boolean): Promise<void> {
     const now = this.options.now();
     const samples = (this.socketRateSamples.get(socket) ?? []).filter(at => now - at < 1000);
     if (samples.length >= NETWORK_RULES.maxMessagesPerSecond) {
@@ -349,24 +385,60 @@ export class AuthoritativeGameServer {
       this.error(socket, 'invalid_message');
       return;
     }
-    if (['room.create', 'room.join', 'queue.join'].includes(message.type) && !this.allowJoinAttempt(ip)) {
+    if (message.type === 'identity.connect') {
+      const currentIdentity = this.identities.get(socket);
+      let identity: VerifiedOnlineIdentity | undefined;
+      try {
+        identity = await this.options.authenticateOnlineUser(message.idToken);
+      } catch {
+        this.error(socket, 'authentication_failed');
+        return;
+      }
+      if (!identity) {
+        this.error(socket, 'auth_unavailable');
+        return;
+      }
+      if (currentIdentity && currentIdentity.uid !== identity.uid) {
+        this.error(socket, 'identity_mismatch');
+        return;
+      }
+      const activeSocket = this.socketsByUid.get(identity.uid);
+      if (activeSocket && activeSocket !== socket && activeSocket.readyState === WebSocket.OPEN) {
+        this.error(socket, 'identity_in_use');
+        return;
+      }
+      const verified = { ...identity, hero: message.hero };
+      this.identities.set(socket, verified);
+      this.socketsByUid.set(identity.uid, socket);
+      this.send(socket, { version: NETWORK_PROTOCOL_VERSION, type: 'identity.ready', nickname: identity.nickname });
+      return;
+    }
+    const identity = this.identities.get(socket);
+    if (!identity) {
+      this.error(socket, 'not_authenticated');
+      return;
+    }
+    if (['room.create', 'room.join', 'queue.join', 'party.queue'].includes(message.type) && !this.allowJoinAttempt(ip)) {
       this.error(socket, 'rate_limited');
       return;
     }
     if (message.type === 'session.resume') {
-      this.resume(socket, message.token);
+      this.resume(socket, message.token, identity);
       return;
     }
     const member = this.memberForSocket(socket);
     if (message.type === 'room.create') {
       if (member) { this.error(socket, 'already_joined'); return; }
-      this.createRoom(socket, message);
+      this.createRoom(socket, identity, message);
     } else if (message.type === 'room.join') {
       if (member) { this.error(socket, 'already_joined'); return; }
-      this.joinRoom(socket, message);
+      this.joinRoom(socket, identity, message);
     } else if (message.type === 'queue.join') {
       if (member) { this.error(socket, 'already_joined'); return; }
-      this.joinQueue(socket, message);
+      this.joinQueue(socket, identity, message);
+    } else if (message.type === 'party.queue') {
+      if (member) { this.error(socket, 'already_joined'); return; }
+      await this.joinPartyQueue(socket, identity, message.partyId);
     } else if (message.type === 'queue.leave') {
       if (member && !member.room) this.removeMember(member);
       else this.error(socket, 'not_in_queue');
@@ -417,13 +489,15 @@ export class AuthoritativeGameServer {
     return undefined;
   }
 
-  private createMember(socket: WebSocket, name: string, hero: Hero): Member {
+  private createMember(socket: WebSocket, identity: VerifiedOnlineIdentity, hero: Hero, partyId?: string): Member {
     const now = this.options.now();
     const member: Member = {
       id: randomBytes(12).toString('hex'),
       token: randomBytes(32).toString('base64url'),
-      name: plainName(name),
+      uid: identity.uid,
+      name: plainName(identity.nickname),
       hero,
+      partyId,
       socket,
       input: { moveX: 0, moveY: 0, aimX: 15.5, aimY: 10.5 },
       sequence: 0,
@@ -447,8 +521,8 @@ export class AuthoritativeGameServer {
     return code;
   }
 
-  private createRoom(socket: WebSocket, message: Extract<ClientMessage, { type: 'room.create' }>): void {
-    const member = this.createMember(socket, message.name, message.hero);
+  private createRoom(socket: WebSocket, identity: VerifiedOnlineIdentity, message: Extract<ClientMessage, { type: 'room.create' }>): void {
+    const member = this.createMember(socket, identity, message.hero);
     const room: Room = {
       id: randomBytes(12).toString('hex'),
       mode: 'custom',
@@ -466,11 +540,11 @@ export class AuthoritativeGameServer {
     this.broadcastLobby(room);
   }
 
-  private joinRoom(socket: WebSocket, message: Extract<ClientMessage, { type: 'room.join' }>): void {
+  private joinRoom(socket: WebSocket, identity: VerifiedOnlineIdentity, message: Extract<ClientMessage, { type: 'room.join' }>): void {
     const room = [...this.rooms.values()].find(candidate => candidate.code === message.roomCode);
     if (!room || room.state) { this.error(socket, 'room_unavailable'); return; }
     if (room.members.length >= 6) { this.error(socket, 'room_full'); return; }
-    const member = this.createMember(socket, message.name, message.hero);
+    const member = this.createMember(socket, identity, message.hero);
     member.room = room;
     room.members.push(member);
     this.joined(member);
@@ -478,11 +552,46 @@ export class AuthoritativeGameServer {
     else this.broadcastLobby(room);
   }
 
-  private joinQueue(socket: WebSocket, message: Extract<ClientMessage, { type: 'queue.join' }>): void {
-    const member = this.createMember(socket, message.name, message.hero);
+  private joinQueue(socket: WebSocket, identity: AuthenticatedSocket, message: Extract<ClientMessage, { type: 'queue.join' }>): void {
+    const member = this.createMember(socket, identity, message.hero);
     this.queue.members.push(member);
     if (this.queue.startedAt === undefined) this.queue.startedAt = this.options.now();
     this.joined(member);
+    this.broadcastQueue();
+    if (this.queue.members.length >= 6) this.startQueueRoom();
+  }
+
+  private async joinPartyQueue(socket: WebSocket, identity: AuthenticatedSocket, partyId: string): Promise<void> {
+    let party: PartyForQueue | undefined;
+    try {
+      party = await this.options.loadParty(partyId);
+    } catch {
+      this.error(socket, 'party_unavailable');
+      return;
+    }
+    if (!party || party.leaderUid !== identity.uid || !party.memberUids.includes(identity.uid)) {
+      this.error(socket, 'party_unavailable');
+      return;
+    }
+    if (this.queue.members.length + party.memberUids.length > 6) {
+      this.error(socket, 'queue_full');
+      return;
+    }
+    const partySockets = party.memberUids.map(uid => {
+      const memberSocket = this.socketsByUid.get(uid);
+      const memberIdentity = memberSocket ? this.identities.get(memberSocket) : undefined;
+      return memberSocket && memberIdentity ? { socket: memberSocket, identity: memberIdentity } : undefined;
+    });
+    if (partySockets.some(entry => !entry) || partySockets.some(entry => this.memberForSocket(entry!.socket) ||
+      this.queue.members.some(member => member.uid === entry!.identity.uid))) {
+      this.error(socket, 'party_members_not_ready');
+      return;
+    }
+    const members = partySockets.map(entry =>
+      this.createMember(entry!.socket, entry!.identity, entry!.identity.hero, party!.id));
+    this.queue.members.push(...members);
+    if (this.queue.startedAt === undefined) this.queue.startedAt = this.options.now();
+    for (const member of members) this.joined(member);
     this.broadcastQueue();
     if (this.queue.members.length >= 6) this.startQueueRoom();
   }
@@ -537,8 +646,27 @@ export class AuthoritativeGameServer {
       player.name = `${player.hero} BOT`;
     }
     const used: Record<Team, Set<Hero>> = { sun: new Set(), moon: new Set() };
-    for (const [index, member] of room.members.filter(member => !member.expired).entries()) {
-      const player = this.slotOrder(state)[index];
+    const members = room.members.filter(member => !member.expired);
+    const orderedSlots = this.slotOrder(state);
+    const teamSlots: Record<Team, PlayerState[]> = {
+      sun: orderedSlots.filter(player => player.team === 'sun'),
+      moon: orderedSlots.filter(player => player.team === 'moon'),
+    };
+    const teamCounts: Record<Team, number> = { sun: 0, moon: 0 };
+    const partyTeams = new Map<string, Team>();
+    const assignments = new Map<Member, PlayerState>();
+    for (const member of members) {
+      const group = member.partyId ? `party:${member.partyId}` : `member:${member.id}`;
+      let team = partyTeams.get(group);
+      if (!team) {
+        team = teamCounts.sun <= teamCounts.moon ? 'sun' : 'moon';
+        partyTeams.set(group, team);
+      }
+      const player = teamSlots[team][teamCounts[team]++];
+      if (player) assignments.set(member, player);
+    }
+    for (const member of members) {
+      const player = assignments.get(member);
       if (!player) break;
       const desired = !used[player.team].has(member.hero) ? member.hero
         : !used[player.team].has(player.hero) ? player.hero
@@ -615,9 +743,9 @@ export class AuthoritativeGameServer {
     }
   }
 
-  private resume(socket: WebSocket, token: string): void {
+  private resume(socket: WebSocket, token: string, identity: VerifiedOnlineIdentity): void {
     const member = this.tokens.get(token);
-    if (!member || member.expired || member.disconnectedAt === undefined ||
+    if (!member || member.uid !== identity.uid || member.expired || member.disconnectedAt === undefined ||
       this.options.now() - member.disconnectedAt >= this.options.reconnectGraceMs) {
       this.error(socket, 'session_expired');
       return;
@@ -649,6 +777,9 @@ export class AuthoritativeGameServer {
   private onClose(socket: WebSocket): void {
     this.sockets.delete(socket);
     this.socketRateSamples.delete(socket);
+    const identity = this.identities.get(socket);
+    this.identities.delete(socket);
+    if (identity && this.socketsByUid.get(identity.uid) === socket) this.socketsByUid.delete(identity.uid);
     const member = this.memberForSocket(socket);
     if (!member) return;
     member.socket = undefined;
@@ -820,11 +951,13 @@ export class AuthoritativeGameServer {
       });
       room.history = room.history.filter(frame => now - frame.at <= NETWORK_RULES.maxLagCompensationMs + 250);
       tickGameWithInputs(room.state, inputs, fixedDelta, rewind);
+      this.persistFinishedMatch(room, now);
       for (const member of room.members) {
         const action = member.input;
         if (!action) continue;
         member.input = { ...action, skill1: false, skill2: false, ultimate: false, skillCancel: false, echo: undefined };
       }
+
       room.snapshotAccumulator += fixedDelta;
       const snapshotInterval = 1 / NETWORK_RULES.snapshotRate;
       if (room.snapshotAccumulator + 1e-9 >= snapshotInterval) {
@@ -832,6 +965,25 @@ export class AuthoritativeGameServer {
         this.broadcastSnapshots(room);
       }
     }
+    }
+
+  private persistFinishedMatch(room: Room, now: number): void {
+    if (!room.state || room.state.phase !== 'finished' || room.historyPersisted ||
+      room.historyPersisting || (room.historyRetryAt !== undefined && now < room.historyRetryAt)) return;
+    const participants = room.members.filter(member => !member.expired && member.playerId)
+      .map(member => ({
+        uid: member.uid,
+        team: room.state!.players.find(player => player.id === member.playerId)!.team,
+      }));
+    if (!participants.length) return;
+    room.historyPersisting = true;
+    void this.options.persistHistory(room.id, room.state.score, participants)
+      .then(() => { room.historyPersisted = true; })
+      .catch(() => {
+        room.historyRetryAt = now + 5000;
+        console.error(`Unable to persist online match history for ${room.id}.`);
+      })
+      .finally(() => { room.historyPersisting = false; });
   }
 }
 

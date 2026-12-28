@@ -1,13 +1,20 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import { BALANCE, type Hero } from './shared/balance';
 import { closestSite, MARKET_MAP, type Point } from './shared/map';
 import type { BotDifficulty, MatchState, PlayerInput } from './shared/model';
 import { confirmHeroSelection, createMatch, getCompositionWarnings, selectHero, tickGame, tileVisible, visibleEnemies } from './shared/simulation';
 import { OnlineGameClient, type ConnectionStatus } from './client/online-game-client';
 import type { ServerMessage } from './shared/network';
+import { canUseOnlineMode } from './account/access';
+import { firebaseConfigured, onlineAuthAvailable } from './account/firebase-config';
+import type { AccountProfile } from './account/account-service';
+import { LegalPanel } from './account/LegalPanel';
+
+const AccountPanel = lazy(() => import('./account/AccountPanel').then(module => ({ default: module.AccountPanel })));
 
 type Language = 'tr' | 'en';
-type Screen = 'home' | 'online' | 'lobby' | 'match';
+type Screen = 'home' | 'account' | 'privacy' | 'terms' | 'online' | 'lobby' | 'match';
 type LiveInput = PlayerInput & {
   touchMoveX: number;
   touchMoveY: number;
@@ -48,6 +55,8 @@ const copy = {
     errorConnection: 'Sunucuya bağlanılamadı. Sunucunun çalıştığını ve adresini kontrol et.',
     errorCodes: 'Oda kodu geçersiz veya oda dolu.', errorSession: 'Maç oturumunun süresi doldu. Yeniden katıl.',
     errorGeneric: 'İstek reddedildi.',
+    account: 'HESAP', privacy: 'GİZLİLİK', terms: 'KOŞULLAR', authenticationRequired: 'Önce yapılandırılmış bir hesap ve takma ad gerekir.',
+    partyNotReady: 'Partideki herkes maç sunucusuna bağlanmalı.', queueFull: 'Kuyruk şu anda dolu.',
   },
   en: {
     offline: 'OFFLINE BOT MATCH', title: 'VOLTA CORE', subtitle: 'Tactics, vision, and timing decide the Market.',
@@ -76,6 +85,8 @@ const copy = {
     errorConnection: 'Could not connect. Check that the game server is running and reachable.',
     errorCodes: 'Room code is invalid or the room is full.', errorSession: 'The match session expired. Join again.',
     errorGeneric: 'Request was rejected.',
+    account: 'ACCOUNT', privacy: 'PRIVACY', terms: 'TERMS', authenticationRequired: 'A configured account and nickname are required first.',
+    partyNotReady: 'Every party member must connect to the match server.', queueFull: 'The queue is currently full.',
   },
 } as const;
 
@@ -96,6 +107,7 @@ const mapWidth = MARKET_MAP[0]!.length;
 const heroes = Object.keys(BALANCE.heroes) as Hero[];
 export default function App() {
   const [screen, setScreen] = useState<Screen>('home');
+  const [legalReturnScreen, setLegalReturnScreen] = useState<Screen>('home');
   const [hero, setHero] = useState<Hero>('KOR');
   const [botDifficulty, setBotDifficulty] = useState<BotDifficulty>('easy');
   const [language, setLanguage] = useState<Language>('tr');
@@ -104,7 +116,8 @@ export default function App() {
   const [gameError, setGameError] = useState<string | null>(null);
   const [stick, setStick] = useState<Point>({ x: 0, y: 0 });
   const [roomCodeInput, setRoomCodeInput] = useState('');
-  const [displayName, setDisplayName] = useState('PLAYER');
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [accountProfile, setAccountProfile] = useState<AccountProfile | null>(null);
   const [roomCode, setRoomCode] = useState<string | undefined>();
   const [networkStatus, setNetworkStatus] = useState<ConnectionStatus>('closed');
   const [lobby, setLobby] = useState<Extract<ServerMessage, { type: 'lobby.update' }> | null>(null);
@@ -115,6 +128,14 @@ export default function App() {
   const canvasRef = useRef<HTMLDivElement>(null);
   const touchRef = useRef<{ x: number; y: number } | null>(null);
   const text = copy[language];
+  const updateAccountProfile = useCallback((profile: AccountProfile | null) => setAccountProfile(profile), []);
+  const onlineAccess = canUseOnlineMode({
+    configured: firebaseConfigured,
+    providerEnabled: onlineAuthAvailable,
+    authenticated: authUser !== null,
+    nickname: accountProfile?.nickname,
+    policiesAccepted: accountProfile?.acceptedPolicyVersion === '1',
+  });
   const state = stateRef.current;
   const player = state?.players.find(actor => actor.human);
   const compositionWarnings = player && state
@@ -123,6 +144,43 @@ export default function App() {
   const warningLabels: Record<string, string> = {
     support: text.warningSupport, vision: text.warningVision, frontline: text.warningFrontline,
   };
+
+  useEffect(() => {
+    if (!firebaseConfigured) return;
+    let active = true;
+    let unsubscribe = (): void => {};
+    void Promise.all([import('./account/firebase-client'), import('firebase/auth')]).then(([client, authModule]) => {
+      if (!active) return;
+      unsubscribe = authModule.onAuthStateChanged(client.auth, user => {
+        setAuthUser(user);
+        setAccountProfile(null);
+        if (!user) {
+          networkRef.current?.dispose();
+          networkRef.current = null;
+          stateRef.current = null;
+          setLobby(null);
+          setScreen(current => ['online', 'lobby', 'match'].includes(current) ? 'home' : current);
+          return;
+        }
+        void import('./account/account-service').then(({ accountAction }) =>
+          accountAction<AccountProfile>({ action: 'initialize' })).then(updateAccountProfile)
+          .catch(error => setNetworkError(error instanceof Error ? error.message : 'account_unavailable'));
+      });
+    }).catch(error => setNetworkError(error instanceof Error ? error.message : 'account_unavailable'));
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [updateAccountProfile]);
+
+  useEffect(() => {
+    if (!['online', 'lobby'].includes(screen) || onlineAccess) return;
+    networkRef.current?.dispose();
+    networkRef.current = null;
+    stateRef.current = null;
+    setLobby(null);
+    setScreen('home');
+  }, [onlineAccess, screen]);
 
   function startMatch(): void {
     networkRef.current?.dispose();
@@ -135,15 +193,14 @@ export default function App() {
     setRevision(value => value + 1);
   }
 
-  function joinOnline(action: 'create' | 'join' | 'casual'): void {
-    networkRef.current?.dispose();
-    setNetworkError(null);
-    setLobby(null);
-    setRoomCode(undefined);
-    setNetworkStatus('connecting');
+  function createOnlineClient(): OnlineGameClient {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const serverUrl = import.meta.env.VITE_GAME_SERVER_URL || `${protocol}//${window.location.hostname}:8787/ws`;
-    const client = new OnlineGameClient(serverUrl, {
+    return new OnlineGameClient(serverUrl, async () => {
+      const { auth } = await import('./account/firebase-client');
+      if (!auth.currentUser) throw new Error('authentication_required');
+      return { idToken: await auth.currentUser.getIdToken(), hero };
+    }, {
       onStatus: setNetworkStatus,
       onState: nextState => {
         stateRef.current = nextState;
@@ -167,7 +224,7 @@ export default function App() {
         } else if (message.type === 'error') {
           setNetworkError(message.code);
           if (message.code === 'session_expired') {
-            client.dispose();
+            networkRef.current?.dispose();
             networkRef.current = null;
             stateRef.current = null;
             setLobby(null);
@@ -176,17 +233,53 @@ export default function App() {
         }
       },
     });
+  }
+
+  function joinOnline(action: 'create' | 'join' | 'casual'): void {
+    if (!onlineAccess) {
+      setNetworkError('authentication_required');
+      return;
+    }
+    networkRef.current?.dispose();
+    setNetworkError(null);
+    setLobby(null);
+    setRoomCode(undefined);
+    setNetworkStatus('connecting');
+    const client = createOnlineClient();
     networkRef.current = client;
     void client.connect().then(() => {
-      const name = displayName.trim() || 'PLAYER';
-      if (action === 'create') client.createRoom(name, hero);
-      else if (action === 'join') client.joinRoom(roomCodeInput, name, hero);
-      else client.joinCasual(name, hero);
+      if (action === 'create') client.createRoom(hero);
+      else if (action === 'join') client.joinRoom(roomCodeInput, hero);
+      else client.joinCasual(hero);
     }).catch(() => {
       setNetworkError('connection_failed');
       setScreen('online');
     });
   }
+
+  async function preparePartyConnection(): Promise<void> {
+    if (!onlineAccess) throw new Error('authentication_required');
+    if (networkRef.current?.connected) return;
+    networkRef.current?.dispose();
+    const client = createOnlineClient();
+    networkRef.current = client;
+    setNetworkError(null);
+    await client.connect();
+  }
+
+  function queueParty(partyId: string): void {
+    if (!onlineAccess || !networkRef.current?.connected) {
+      setNetworkError('authentication_required');
+      return;
+    }
+    networkRef.current.queueParty(partyId);
+  }
+
+  const partyErrorText = networkError === 'party_members_not_ready'
+    ? text.partyNotReady
+    : networkError === 'queue_full' ? text.queueFull
+      : networkError === 'auth_unavailable' || networkError === 'not_authenticated'
+        ? text.authenticationRequired : networkError ? text.errorGeneric : undefined;
 
   function exitOnline(): void {
     networkRef.current?.leave();
@@ -310,6 +403,30 @@ export default function App() {
     setStick({ x: 0, y: 0 });
   }
 
+  if (screen === 'account' && firebaseConfigured) {
+    return (
+      <Suspense fallback={<main className="home-shell"><p className="network-status">{language === 'tr' ? 'HESAP YÜKLENİYOR' : 'LOADING ACCOUNT'}</p></main>}>
+        <AccountPanel
+          language={language}
+          user={authUser}
+          isPartyReady={networkRef.current?.connected ?? false}
+          onlineError={partyErrorText}
+          onProfile={updateAccountProfile}
+          onBack={() => setScreen('home')}
+          onToggleLanguage={() => setLanguage(current => current === 'tr' ? 'en' : 'tr')}
+          onOpenLegal={kind => { setLegalReturnScreen('account'); setScreen(kind); }}
+          onPrepareParty={preparePartyConnection}
+          onQueueParty={queueParty}
+        />
+      </Suspense>
+    );
+  }
+
+  if (screen === 'privacy' || screen === 'terms') {
+    return <LegalPanel language={language} kind={screen} onBack={() => setScreen(legalReturnScreen)}
+      onToggleLanguage={() => setLanguage(current => current === 'tr' ? 'en' : 'tr')} />;
+  }
+
   if (screen === 'home') {
     return (
       <main className="home-shell">
@@ -318,7 +435,10 @@ export default function App() {
         <header className="topline">
           <span className="wordmark">V<span>·</span>C</span>
           <div className="offline-pill"><i />{text.offline}</div>
-          <button className="language-toggle" onClick={() => setLanguage(language === 'tr' ? 'en' : 'tr')}>{language.toUpperCase()} / {language === 'tr' ? 'EN' : 'TR'}</button>
+          <div className="home-header-actions">
+            {firebaseConfigured && <button className="text-button" onClick={() => setScreen('account')}>{text.account}</button>}
+            <button className="language-toggle" onClick={() => setLanguage(language === 'tr' ? 'en' : 'tr')}>{language.toUpperCase()} / {language === 'tr' ? 'EN' : 'TR'}</button>
+          </div>
         </header>
         <section className="hero-intro">
           <div className="eyebrow">{text.division} <span>01 / 07</span></div>
@@ -358,9 +478,15 @@ export default function App() {
             </div></div>
             <button className="primary-button" onClick={startMatch}><span>{text.start}</span><span className="button-arrow">↗</span></button>
           </div>
-          <button className="text-button online-entry" onClick={() => { setNetworkError(null); setScreen('online'); }}>{text.online}</button>
+          {onlineAccess && <button className="text-button online-entry" onClick={() => { setNetworkError(null); setScreen('online'); }}>{text.online}</button>}
         </section>
-        <footer className="home-footer"><span>© VOLTA CORE</span><span>{text.footer}</span><span>BUILD 0.1</span></footer>
+        <footer className="home-footer">
+          <span>© VOLTA CORE</span><span>{text.footer}</span><span>BUILD 0.1</span>
+          <div className="home-legal-links">
+            <button className="text-button" onClick={() => { setLegalReturnScreen('home'); setScreen('privacy'); }}>{text.privacy}</button>
+            <button className="text-button" onClick={() => { setLegalReturnScreen('home'); setScreen('terms'); }}>{text.terms}</button>
+          </div>
+        </footer>
       </main>
     );
   }
@@ -385,12 +511,7 @@ export default function App() {
           <p>{text.onlineDesc}</p>
         </section>
         <section className="online-panel">
-          <div className="match-details"><b>{hero}</b><small>{text.selection}</small></div>
-          <div className="room-name-row">
-            <label htmlFor="player-name">{text.playerName}</label>
-            <input id="player-name" maxLength={16} autoComplete="nickname" value={displayName}
-              onChange={event => setDisplayName(event.target.value.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 16))} />
-          </div>
+          <div className="match-details"><b>{accountProfile?.nickname}</b><small>{hero} · {text.selection}</small></div>
           <button className="primary-button" disabled={networkStatus === 'connecting'} onClick={() => joinOnline('create')}>{text.customRoom}<span className="button-arrow">↗</span></button>
           <div className="room-join-row">
             <label htmlFor="room-code">{text.roomCode}</label>

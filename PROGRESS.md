@@ -2,7 +2,7 @@
 
 ## Current scope
 
-Stages 1 and 2 from `GAME_SPEC.md` are implemented and locally verified. Do not begin Stage 3 before the Stage 2 gate is accepted.
+Stages 1–3 from `GAME_SPEC.md` are implemented and locally verified. Do not begin Stage 4 before the Stage 3 gate is accepted.
 
 ## Stage 1 — Offline 3v3 bot match
 
@@ -73,3 +73,34 @@ Status: implemented; automated Stage 2 gate passed. No Stage 3 functionality is 
 - `npm run build` — passed; Vite emitted the existing Phaser chunk-size advisory.
 - Local browser — hero-selection screen loaded; VEGA selection preserved unique allied picks; confirmation entered preparation.
 - Stage 1 phone play-test — not performed; remains unchecked above.
+
+## Stage 3 — Online play
+
+Status: implemented and locally verified. The automated and two-browser match gates passed; no public deployment or separate physical-device test is claimed.
+
+### Evidence recorded
+
+- Added a Node.js WebSocket server with a fixed 30 Hz simulation, 20 Hz per-room snapshots, health endpoint, validated/versioned messages, 4 KiB payload cap, per-socket and join-attempt rate limits, monotonic per-player input sequences, and bounded 150 ms hit rewind.
+- Added six-digit custom rooms, casual queueing with bot fill after 20 seconds, reconnect slots, immediate bot takeover on disconnect, live-player-only AFK takeover, and reconnect slot restoration. Bots remain visibly labeled BOT.
+- Added client movement prediction, snapshot reconciliation, remote-player interpolation, reconnect handling, lobby/hero-selection/match UI, and a user-provided ephemeral room display name. No account, Firebase, ranked queue, or online rewards were added.
+- Snapshot filtering omits unseen enemy actors, removes the hidden Core carrier ID, and clips enemy line-effect coordinates to the team's visible segment. Tests cover those cases plus malformed/teleport-shaped payloads, replay/gapped/stale inputs, 400 ms delayed input, the 150 ms rewind cap, custom rooms, casual bot fill, reconnect, and AFK takeover.
+- Two independent local browser clients created and joined a custom room as Alice and Bob, started the same match, confirmed hero selection, and reached active play with real bots filling the remaining slots. A desktop-browser keyboard input moved the local player marker from x=14.5 to x=18.0. This was a localhost browser test, not a separate-device or public-WAN test.
+- Reconnect, AFK, and casual-fill tests shorten their timers for speed; default production intervals remain 20 seconds.
+- `npm test -- --run` — passed (4 files, 34 tests).
+- `npm run typecheck` — passed for the browser client and server.
+- `npm run build` — passed; Vite reports the dynamically loaded Phaser chunk advisory (1,208.43 kB minified, 332.40 kB gzip).
+- `npm install --package-lock-only --ignore-scripts` — completed with 0 reported vulnerabilities.
+
+### Stage 3 gate checklist
+
+- [x] Authoritative 30 Hz server simulation, 20 Hz snapshots, prediction/reconciliation, interpolation, and rewind bounded to 150 ms.
+- [x] Real two-browser custom-room match; both clients joined the same active match, while open slots were clearly labeled BOT.
+- [x] Six-digit rooms, casual queue/bot-fill timeout, reconnect grace, reconnect takeover/slot reclaim, and AFK takeover are implemented and integration-tested.
+- [x] Hidden enemy coordinates are filtered from player, Core, and line-effect snapshots; malformed movement/teleport data, replayed/gapped inputs, and stale inputs are rejected.
+- [x] Automated suite, TypeScript checks, production build, and local two-browser play check pass. The test suite exercises a 400 ms delayed input and confirms rewind is capped at 150 ms.
+
+### Known limitations
+
+- Online rooms and match state are in-memory on one server instance; restarting it ends active rooms. Public deployment needs HTTPS/WSS via a TLS-terminating proxy.
+- The delayed-input test does not simulate packet loss or a public-WAN connection; the browser match used localhost. These are not represented as verified.
+- Physical phone testing remains unperformed, as recorded under Stage 1.

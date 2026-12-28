@@ -12,6 +12,7 @@ export interface PlayerState {
   team: Team;
   hero: Hero;
   human: boolean;
+  isBot: boolean;
   x: number;
   y: number;
   hp: number;

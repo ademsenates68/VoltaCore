@@ -3,9 +3,11 @@ import { BALANCE, type Hero } from './shared/balance';
 import { closestSite, MARKET_MAP, type Point } from './shared/map';
 import type { BotDifficulty, MatchState, PlayerInput } from './shared/model';
 import { confirmHeroSelection, createMatch, getCompositionWarnings, selectHero, tickGame, tileVisible, visibleEnemies } from './shared/simulation';
+import { OnlineGameClient, type ConnectionStatus } from './client/online-game-client';
+import type { ServerMessage } from './shared/network';
 
 type Language = 'tr' | 'en';
-type Screen = 'home' | 'match';
+type Screen = 'home' | 'online' | 'lobby' | 'match';
 type LiveInput = PlayerInput & {
   touchMoveX: number;
   touchMoveY: number;
@@ -36,7 +38,16 @@ const copy = {
     warningSupport: 'Destek eksik', warningVision: 'Bilgi/görüş eksik', warningFrontline: 'Ön hat eksik',
     normal: 'Normal', hard: 'Zor', difficulty: 'BOT ZORLUĞU',
     cancel: 'İPTAL',
-    footer: 'ÇEVRİMDIŞI OYUN · HESAP GEREKMEZ',
+    footer: 'ÇEVRİMDIŞI OYUN · HESAP GEREKMEZ', online: 'ÇEVRİMİÇİ MODLAR',
+    onlineTitle: 'GERÇEK OYUNCULARLA OYNA', onlineDesc: 'Oda koduyla arkadaşlarını çağır veya gerçek oyuncu kuyruğuna katıl.',
+    customRoom: 'ÖZEL ODA OLUŞTUR', joinRoom: 'ODA KODUYLA KATIL', playerName: 'OYUNCU ADI', roomCode: '6 HANELİ ODA KODU',
+    join: 'KATIL', casual: 'RASTGELE MAÇ ARA', lobby: 'MAÇ LOBİSİ', waiting: 'OYUNCULAR BEKLENİYOR',
+    startRoom: 'MAÇI BAŞLAT', leaveRoom: 'LOBİDEN AYRIL', connected: 'BAĞLI', connecting: 'BAĞLANIYOR',
+    reconnecting: 'YENİDEN BAĞLANIYOR', disconnected: 'BAĞLANTI KESİLDİ', wait: 'Bot doldurma süresi',
+    players: 'OYUNCULAR', room: 'ODA', onlineLabel: 'ÇEVRİMİÇİ MAÇ', backOnline: 'ÇEVRİMİÇİ MENÜYE DÖN',
+    errorConnection: 'Sunucuya bağlanılamadı. Sunucunun çalıştığını ve adresini kontrol et.',
+    errorCodes: 'Oda kodu geçersiz veya oda dolu.', errorSession: 'Maç oturumunun süresi doldu. Yeniden katıl.',
+    errorGeneric: 'İstek reddedildi.',
   },
   en: {
     offline: 'OFFLINE BOT MATCH', title: 'VOLTA CORE', subtitle: 'Tactics, vision, and timing decide the Market.',
@@ -55,7 +66,16 @@ const copy = {
     warningSupport: 'Missing support', warningVision: 'Missing scouting/control', warningFrontline: 'Missing frontline',
     normal: 'Normal', hard: 'Hard', difficulty: 'BOT DIFFICULTY',
     cancel: 'CANCEL',
-    footer: 'OFFLINE PLAY · NO ACCOUNT REQUIRED',
+    footer: 'OFFLINE PLAY · NO ACCOUNT REQUIRED', online: 'ONLINE MODES',
+    onlineTitle: 'PLAY WITH REAL PLAYERS', onlineDesc: 'Invite friends with a room code or join the real-player casual queue.',
+    customRoom: 'CREATE CUSTOM ROOM', joinRoom: 'JOIN WITH ROOM CODE', playerName: 'PLAYER NAME', roomCode: '6-DIGIT ROOM CODE',
+    join: 'JOIN', casual: 'FIND CASUAL MATCH', lobby: 'MATCH LOBBY', waiting: 'WAITING FOR PLAYERS',
+    startRoom: 'START MATCH', leaveRoom: 'LEAVE LOBBY', connected: 'CONNECTED', connecting: 'CONNECTING',
+    reconnecting: 'RECONNECTING', disconnected: 'DISCONNECTED', wait: 'Bot fill in',
+    players: 'PLAYERS', room: 'ROOM', onlineLabel: 'ONLINE MATCH', backOnline: 'BACK TO ONLINE MENU',
+    errorConnection: 'Could not connect. Check that the game server is running and reachable.',
+    errorCodes: 'Room code is invalid or the room is full.', errorSession: 'The match session expired. Join again.',
+    errorGeneric: 'Request was rejected.',
   },
 } as const;
 
@@ -83,7 +103,14 @@ export default function App() {
   const [gameLoading, setGameLoading] = useState(false);
   const [gameError, setGameError] = useState<string | null>(null);
   const [stick, setStick] = useState<Point>({ x: 0, y: 0 });
+  const [roomCodeInput, setRoomCodeInput] = useState('');
+  const [displayName, setDisplayName] = useState('PLAYER');
+  const [roomCode, setRoomCode] = useState<string | undefined>();
+  const [networkStatus, setNetworkStatus] = useState<ConnectionStatus>('closed');
+  const [lobby, setLobby] = useState<Extract<ServerMessage, { type: 'lobby.update' }> | null>(null);
+  const [networkError, setNetworkError] = useState<string | null>(null);
   const stateRef = useRef<MatchState | null>(null);
+  const networkRef = useRef<OnlineGameClient | null>(null);
   const inputRef = useRef<LiveInput>(emptyInput());
   const canvasRef = useRef<HTMLDivElement>(null);
   const touchRef = useRef<{ x: number; y: number } | null>(null);
@@ -98,17 +125,88 @@ export default function App() {
   };
 
   function startMatch(): void {
+    networkRef.current?.dispose();
+    networkRef.current = null;
+    setLobby(null);
+    setRoomCode(undefined);
     stateRef.current = createMatch(hero, Date.now(), botDifficulty);
     inputRef.current = emptyInput();
     setScreen('match');
     setRevision(value => value + 1);
   }
 
+  function joinOnline(action: 'create' | 'join' | 'casual'): void {
+    networkRef.current?.dispose();
+    setNetworkError(null);
+    setLobby(null);
+    setRoomCode(undefined);
+    setNetworkStatus('connecting');
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const serverUrl = import.meta.env.VITE_GAME_SERVER_URL || `${protocol}//${window.location.hostname}:8787/ws`;
+    const client = new OnlineGameClient(serverUrl, {
+      onStatus: setNetworkStatus,
+      onState: nextState => {
+        stateRef.current = nextState;
+        setRevision(value => value + 1);
+      },
+      onMessage: message => {
+        if (message.type === 'room.joined') {
+          setRoomCode(message.roomCode);
+          setScreen('lobby');
+        } else if (message.type === 'lobby.update') {
+          setLobby(message);
+          setScreen(current => current === 'match' ? current : 'lobby');
+        } else if (message.type === 'match.start') {
+          stateRef.current = message.state;
+          setScreen('match');
+          setRevision(value => value + 1);
+        } else if (message.type === 'session.resumed' && message.state) {
+          stateRef.current = message.state;
+          setScreen('match');
+          setRevision(value => value + 1);
+        } else if (message.type === 'error') {
+          setNetworkError(message.code);
+          if (message.code === 'session_expired') {
+            client.dispose();
+            networkRef.current = null;
+            stateRef.current = null;
+            setLobby(null);
+            setScreen('online');
+          }
+        }
+      },
+    });
+    networkRef.current = client;
+    void client.connect().then(() => {
+      const name = displayName.trim() || 'PLAYER';
+      if (action === 'create') client.createRoom(name, hero);
+      else if (action === 'join') client.joinRoom(roomCodeInput, name, hero);
+      else client.joinCasual(name, hero);
+    }).catch(() => {
+      setNetworkError('connection_failed');
+      setScreen('online');
+    });
+  }
+
+  function exitOnline(): void {
+    networkRef.current?.leave();
+    networkRef.current = null;
+    stateRef.current = null;
+    setLobby(null);
+    setRoomCode(undefined);
+    setScreen('online');
+  }
+
   useEffect(() => {
     if (screen !== 'match') return;
     const interval = window.setInterval(() => {
       if (stateRef.current) {
-        tickGame(stateRef.current, inputRef.current);
+        const network = networkRef.current;
+        if (network) {
+          network.sendInput(inputRef.current);
+          const renderState = network.getRenderState();
+          if (renderState) stateRef.current = renderState;
+        } else tickGame(stateRef.current, inputRef.current);
         inputRef.current.skill1 = false;
         inputRef.current.skill2 = false;
         inputRef.current.ultimate = false;
@@ -260,6 +358,86 @@ export default function App() {
             </div></div>
             <button className="primary-button" onClick={startMatch}><span>{text.start}</span><span className="button-arrow">↗</span></button>
           </div>
+          <button className="text-button online-entry" onClick={() => { setNetworkError(null); setScreen('online'); }}>{text.online}</button>
+        </section>
+        <footer className="home-footer"><span>© VOLTA CORE</span><span>{text.footer}</span><span>BUILD 0.1</span></footer>
+      </main>
+    );
+  }
+
+  if (screen === 'online') {
+    const errorText = networkError === 'session_expired'
+      ? text.errorSession
+      : networkError === 'connection_failed' || networkError === 'connection_timeout'
+      ? text.errorConnection
+      : ['room_unavailable', 'room_full'].includes(networkError ?? '')
+        ? text.errorCodes : networkError ? text.errorGeneric : null;
+    return (
+      <main className="home-shell">
+        <header className="topline">
+          <button className="text-button" onClick={() => setScreen('home')}>← {text.back}</button>
+          <div className="offline-pill"><i />{text.onlineLabel}</div>
+          <button className="language-toggle" onClick={() => setLanguage(language === 'tr' ? 'en' : 'tr')}>{language.toUpperCase()} / {language === 'tr' ? 'EN' : 'TR'}</button>
+        </header>
+        <section className="hero-intro">
+          <div className="eyebrow">{text.division} <span>CORE RUSH</span></div>
+          <h1>{text.onlineTitle}<span className="title-dot">.</span></h1>
+          <p>{text.onlineDesc}</p>
+        </section>
+        <section className="online-panel">
+          <div className="match-details"><b>{hero}</b><small>{text.selection}</small></div>
+          <div className="room-name-row">
+            <label htmlFor="player-name">{text.playerName}</label>
+            <input id="player-name" maxLength={16} autoComplete="nickname" value={displayName}
+              onChange={event => setDisplayName(event.target.value.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 16))} />
+          </div>
+          <button className="primary-button" disabled={networkStatus === 'connecting'} onClick={() => joinOnline('create')}>{text.customRoom}<span className="button-arrow">↗</span></button>
+          <div className="room-join-row">
+            <label htmlFor="room-code">{text.roomCode}</label>
+            <input id="room-code" inputMode="numeric" autoComplete="off" maxLength={6} value={roomCodeInput}
+              onChange={event => setRoomCodeInput(event.target.value.replace(/\D/g, '').slice(0, 6))} />
+            <button className="secondary-button" disabled={roomCodeInput.length !== 6 || networkStatus === 'connecting'} onClick={() => joinOnline('join')}>{text.join}</button>
+          </div>
+          <button className="primary-button" disabled={networkStatus === 'connecting'} onClick={() => joinOnline('casual')}>{text.casual}<span className="button-arrow">↗</span></button>
+          {networkStatus === 'connecting' && <p className="network-status" role="status">{text.connecting}</p>}
+          {errorText && <p className="network-error" role="alert">{errorText}</p>}
+        </section>
+        <footer className="home-footer"><span>© VOLTA CORE</span><span>{text.footer}</span><span>BUILD 0.1</span></footer>
+      </main>
+    );
+  }
+
+  if (screen === 'lobby') {
+    const statusLabel = networkStatus === 'connected' ? text.connected
+      : networkStatus === 'reconnecting' ? text.reconnecting
+        : networkStatus === 'connecting' ? text.connecting : text.disconnected;
+    return (
+      <main className="home-shell">
+        <header className="topline">
+          <span className="wordmark">V<span>·</span>C</span>
+          <div className="offline-pill"><i />{statusLabel}</div>
+          <button className="language-toggle" onClick={() => setLanguage(language === 'tr' ? 'en' : 'tr')}>{language.toUpperCase()} / {language === 'tr' ? 'EN' : 'TR'}</button>
+        </header>
+        <section className="hero-intro">
+          <div className="eyebrow">{lobby?.mode === 'casual' ? text.casual : text.customRoom}</div>
+          <h1>{text.lobby}<span className="title-dot">.</span></h1>
+          <p>{lobby?.mode === 'casual' ? text.waiting : `${text.room}: ${roomCode ?? '------'}`}</p>
+        </section>
+        <section className="online-panel">
+          {roomCode && <div className="room-code-display"><small>{text.roomCode}</small><strong>{roomCode}</strong></div>}
+          {lobby?.mode === 'casual' && <p className="network-status">{text.wait}: {Math.ceil(lobby.waitMs / 1000)}s</p>}
+          <h2>{text.players} · {lobby?.playerCount ?? 0}/6</h2>
+          <div className="online-roster">{lobby?.roster.map(entry =>
+            <div className="online-roster-entry" key={entry.id}><span>{entry.hero}</span><b>{entry.name}</b>
+              {entry.isBot && <small>{text.bot}</small>}
+              {!entry.connected && !entry.isBot && <small>{text.reconnecting}</small>}
+            </div>)}</div>
+          {lobby?.mode === 'custom' && lobby.owner &&
+            <button className="primary-button" disabled={(lobby.playerCount ?? 0) < 2} onClick={() => networkRef.current?.startRoom()}>
+              {text.startRoom}<span className="button-arrow">↗</span>
+            </button>}
+          <button className="text-button" onClick={exitOnline}>{text.leaveRoom}</button>
+          {networkError && <p className="network-error" role="alert">{text.errorGeneric}</p>}
         </section>
         <footer className="home-footer"><span>© VOLTA CORE</span><span>{text.footer}</span><span>BUILD 0.1</span></footer>
       </main>
@@ -283,7 +461,8 @@ export default function App() {
     state.echoMarkers.some(marker => marker.ownerTeam === player.team && marker.reveal > 0 &&
       Math.hypot(actor.x - marker.x, actor.y - marker.y) <= BALANCE.echo.radius));
   const minimapEnemies = [...new Set([...visible, ...echoRevealed])];
-  const bots = state.players.filter(actor => !actor.human);
+  const bots = state.players.filter(actor => actor.isBot);
+  const rosterEntries = networkRef.current ? state.players : bots;
 
   return (
     <main className="match-shell" data-revision={revision}>
@@ -293,16 +472,23 @@ export default function App() {
           {gameError ? `Game failed to load: ${gameError}` : language === 'tr' ? 'OYUN YÜKLENİYOR' : 'LOADING GAME'}
         </div>
       )}
+      {networkRef.current && networkStatus !== 'connected' && state.phase !== 'finished' &&
+        <div className="network-match-status" role="status">
+          {networkStatus === 'reconnecting' ? text.reconnecting : text.disconnected}
+        </div>}
       <div className="match-vignette" />
       <header className="match-header">
-        <button className="exit-button" onClick={() => setScreen('home')} aria-label={text.back}>←</button>
-        <div className="match-brand"><b>VOLTA<span>·</span>CORE</b><small>{text.offline}</small></div>
+        <button className="exit-button" onClick={() => {
+          if (networkRef.current) exitOnline();
+          else setScreen('home');
+        }} aria-label={text.back}>←</button>
+        <div className="match-brand"><b>VOLTA<span>·</span>CORE</b><small>{networkRef.current ? text.onlineLabel : text.offline}</small></div>
         <div className="round-score"><div><span className="team-dot sun-dot" />{state.score.sun}</div><span className="score-separator">:</span><div>{state.score.moon}<span className="team-dot moon-dot" /></div><small>{text.round} {state.round}/5</small></div>
         <div className="round-clock"><span>{state.phase === 'hero-select' ? `${Math.ceil(state.phaseTime)}s` : `${minutes}:${seconds}`}</span><small>{state.phase === 'hero-select' ? text.draft : state.phase === 'preparation' ? text.preparation : side}</small></div>
         <div className="objective-chip"><small>{text.objective}</small><b>{objective}</b><span className="objective-pip" /></div>
       </header>
 
-      <aside className="roster-panel"><span className="roster-title">{text.map} <i>·</i> {side}</span>{bots.map(bot => <div key={bot.id} className={`roster-entry ${bot.team === player.team ? 'ally' : ''}`}><span className="roster-glyph">{bot.hero.slice(0, 1)}</span><span>{bot.hero}</span><b>{text.bot}</b><i className={bot.alive ? 'alive' : 'down'} /></div>)}</aside>
+      <aside className="roster-panel"><span className="roster-title">{text.map} <i>·</i> {side}</span>{rosterEntries.map(actor => <div key={actor.id} className={`roster-entry ${actor.team === player.team ? 'ally' : ''}`}><span className="roster-glyph">{actor.hero.slice(0, 1)}</span><span>{actor.isBot ? actor.hero : actor.name}</span>{actor.isBot && <b>{text.bot}</b>}<i className={actor.alive ? 'alive' : 'down'} /></div>)}</aside>
 
       <aside className="mini-map" aria-label={text.map}>
         <div className="mini-map-label">{text.map} <span>· CORE RUSH</span></div>
@@ -331,9 +517,12 @@ export default function App() {
         <section className="draft-card" aria-label={text.draft}>
           <header><div><small>{text.draft} · {text.map}</small><h2>{text.select}</h2></div><b>{Math.ceil(state.phaseTime)}s</b></header>
           <div className="draft-roster">{state.players.filter(actor => actor.team === player.team).map(actor =>
-            <span key={actor.id} className={actor.human ? 'human-pick' : ''}>{actor.hero}{actor.human ? '' : ` · ${text.bot}`}</span>)}</div>
+            <span key={actor.id} className={actor.human ? 'human-pick' : ''}>{actor.hero}{actor.isBot ? ` · ${text.bot}` : actor.human ? '' : ` · ${actor.name}`}</span>)}</div>
           <div className="draft-heroes">{heroes.map(item => <button key={item} className={player.hero === item ? 'selected' : ''} style={{ '--hero-color': heroCopy[item].color } as React.CSSProperties}
-            onClick={() => { if (selectHero(state, item)) { setHero(item); setRevision(value => value + 1); } }}>
+            onClick={() => {
+              if (networkRef.current) networkRef.current.selectHero(item);
+              else if (selectHero(state, item)) { setHero(item); setRevision(value => value + 1); }
+            }}>
             <b>{item}</b><small>{heroCopy[item].role[language]}</small>
           </button>)}</div>
           <div className="draft-composition"><b>{text.composition}</b>
@@ -343,7 +532,10 @@ export default function App() {
           </div>
           <div className="draft-suggestions"><b>{text.suggestions}</b>{Object.entries(BALANCE.compositions).map(([name, lineup]) =>
             <span key={name}>{name}: {lineup.join(' + ')}</span>)}</div>
-          <button className="primary-button draft-confirm" onClick={() => { confirmHeroSelection(state); setRevision(value => value + 1); }}>{text.lockPick}<span className="button-arrow">✓</span></button>
+          <button className="primary-button draft-confirm" onClick={() => {
+            if (networkRef.current) networkRef.current.confirmHero();
+            else { confirmHeroSelection(state); setRevision(value => value + 1); }
+          }}>{text.lockPick}<span className="button-arrow">✓</span></button>
         </section>
       </div>}
 
@@ -370,7 +562,9 @@ export default function App() {
         </div>
       </div>
 
-      {state.phase === 'finished' && <div className="result-overlay"><div className="result-card"><span className="result-kicker">{text.result} · CORE RUSH</span><div className="result-emblem">{state.winner === player.team ? '✦' : '◌'}</div><h2>{state.winner === player.team ? text.victory : text.defeat}</h2><p>{state.score.sun} <i>:</i> {state.score.moon} <span>· {state.round} {text.round}</span></p><div className="result-bots">{bots.map(bot => <span key={bot.id}>{bot.hero} <b>BOT</b></span>)}</div><button className="primary-button" onClick={startMatch}>{text.restart}<span className="button-arrow">↻</span></button><button className="text-button" onClick={() => setScreen('home')}>{text.back}</button></div></div>}
+      {state.phase === 'finished' && <div className="result-overlay"><div className="result-card"><span className="result-kicker">{text.result} · CORE RUSH</span><div className="result-emblem">{state.winner === player.team ? '✦' : '◌'}</div><h2>{state.winner === player.team ? text.victory : text.defeat}</h2><p>{state.score.sun} <i>:</i> {state.score.moon} <span>· {state.round} {text.round}</span></p><div className="result-bots">{bots.map(bot => <span key={bot.id}>{bot.hero} <b>{text.bot}</b></span>)}</div>{networkRef.current
+        ? <button className="primary-button" onClick={exitOnline}>{text.backOnline}</button>
+        : <button className="primary-button" onClick={startMatch}>{text.restart}<span className="button-arrow">↻</span></button>}<button className="text-button" onClick={() => { networkRef.current?.leave(); networkRef.current = null; setScreen('home'); }}>{text.back}</button></div></div>}
     </main>
   );
 }

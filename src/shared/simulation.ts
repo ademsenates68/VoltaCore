@@ -9,7 +9,7 @@ const isAttack = (state: MatchState, team: Team): boolean => state.attackers ===
 function makePlayer(id: string, team: Team, hero: Hero, human: boolean, x: number, y: number): PlayerState {
   const stats = BALANCE.heroes[hero];
   return {
-    id, team, hero, human, x, y, hp: stats.hp, alive: true, ammo: stats.magazine,
+    id, team, hero, human, isBot: !human, x, y, hp: stats.hp, alive: true, ammo: stats.magazine,
     reload: 0, fireCooldown: 0, shotFlash: 0, shotAngle: 0, lastDamage: 0, lastHitPrecision: false, hitConfirm: 0,
     hitConfirmPrecision: false,
     plantProgress: 0, defuseProgress: 0,
@@ -49,10 +49,10 @@ export function getCompositionWarnings(heroes: readonly Hero[]): string[] {
   return warnings;
 }
 
-function configureHero(player: PlayerState, hero: Hero): void {
+export function configurePlayerHero(player: PlayerState, hero: Hero): void {
   const stats = BALANCE.heroes[hero];
   player.hero = hero;
-  player.name = player.human ? 'OYUNCU' : `${hero} BOT`;
+  if (player.isBot) player.name = `${hero} BOT`;
   player.hp = stats.hp;
   player.ammo = stats.magazine;
   player.reload = 0;
@@ -72,8 +72,41 @@ export function visibleEffects(state: MatchState, team: Team): MatchState['smoke
 }
 
 export function visibleAbilityEffects(state: MatchState, team: Team): AbilityEffect[] {
-  return state.abilityEffects.filter(effect => effect.ownerTeam === team || effect.mode === 'ray' ||
-    tileVisible(state, team, effect, undefined));
+  return state.abilityEffects.flatMap(effect => {
+    if (effect.ownerTeam === team) return [effect];
+    if (effect.endX === undefined || effect.endY === undefined) {
+      return tileVisible(state, team, effect, undefined) ? [effect] : [];
+    }
+    const end = { x: effect.endX, y: effect.endY };
+    const distanceToEnd = distance(effect, end);
+    const steps = Math.ceil(distanceToEnd / 0.2);
+    let runStart: Point | undefined;
+    let runEnd: Point | undefined;
+    let bestRun: { start: Point; end: Point; length: number } | undefined;
+    const finishRun = (): void => {
+      if (!runStart || !runEnd) return;
+      const length = distance(runStart, runEnd);
+      if (!bestRun || length > bestRun.length) bestRun = { start: runStart, end: runEnd, length };
+      runStart = undefined;
+      runEnd = undefined;
+    };
+    for (let index = 1; index <= steps; index++) {
+      const ratio = index / steps;
+      const point = {
+        x: effect.x + (end.x - effect.x) * ratio,
+        y: effect.y + (end.y - effect.y) * ratio,
+      };
+      if (tileVisible(state, team, point, undefined)) {
+        runStart ??= point;
+        runEnd = point;
+      } else finishRun();
+    }
+    finishRun();
+    if (!bestRun) return [];
+    return bestRun.length > 0.05
+      ? [{ ...effect, x: bestRun.start.x, y: bestRun.start.y, endX: bestRun.end.x, endY: bestRun.end.y }]
+      : [{ ...effect, x: bestRun.start.x, y: bestRun.start.y, endX: undefined, endY: undefined }];
+  });
 }
 
 function spawnFor(isAttacker: boolean, index: number): Point {
@@ -104,14 +137,20 @@ export function createMatch(hero: Hero = 'KOR', seed = Date.now(), botDifficulty
 }
 
 export function selectHero(state: MatchState, hero: Hero): boolean {
-  if (state.phase !== 'hero-select') return false;
   const human = state.players.find(player => player.human);
-  if (!human) return false;
-  const conflictingBot = state.players.find(player => player.team === human.team && !player.human && player.hero === hero);
-  if (hero === human.hero) return true;
-  const previousHero = human.hero;
-  configureHero(human, hero);
-  if (conflictingBot) configureHero(conflictingBot, previousHero);
+  return human ? selectHeroForPlayer(state, human.id, hero) : false;
+}
+
+export function selectHeroForPlayer(state: MatchState, playerId: string, hero: Hero): boolean {
+  if (state.phase !== 'hero-select') return false;
+  const picker = state.players.find(player => player.id === playerId && !player.isBot);
+  if (!picker) return false;
+  const conflict = state.players.find(player => player.id !== picker.id && player.team === picker.team && player.hero === hero);
+  if (hero === picker.hero) return true;
+  if (conflict && !conflict.isBot) return false;
+  const previousHero = picker.hero;
+  configurePlayerHero(picker, hero);
+  if (conflict) configurePlayerHero(conflict, previousHero);
   return true;
 }
 
@@ -224,12 +263,26 @@ function movePlayer(state: MatchState, player: PlayerState, moveX: number, moveY
   }
 }
 
+export function predictPlayerMovement(
+  state: MatchState,
+  playerId: string,
+  input: PlayerInput,
+  delta = 1 / BALANCE.tickRate,
+): Point | undefined {
+  const player = state.players.find(actor => actor.id === playerId);
+  if (!player || !player.alive) return undefined;
+  const predicted = { ...player };
+  movePlayer(state, predicted, input.moveX, input.moveY, delta);
+  return { x: predicted.x, y: predicted.y };
+}
+
 function hitTarget(
   state: MatchState,
   shooter: PlayerState,
   aim: Point,
   damageOverride?: number,
   blastRadius = 0,
+  historicalPositions?: ReadonlyMap<string, Point>,
 ): void {
   const stats = BALANCE.heroes[shooter.hero];
   const dx = aim.x - shooter.x;
@@ -238,14 +291,16 @@ function hitTarget(
   if (!length) return;
   const end = { x: shooter.x + dx / length * stats.range, y: shooter.y + dy / length * stats.range };
   const targets = state.players
-    .filter(target => target.alive && target.team !== shooter.team && distance(shooter, target) <= stats.range && hasLineOfSight(state, shooter, target, shooter))
+    .map(target => ({ target, position: historicalPositions?.get(target.id) ?? target }))
+    .filter(({ target, position }) => target.alive && target.team !== shooter.team &&
+      distance(shooter, position) <= stats.range && hasLineOfSight(state, shooter, position, shooter))
     .map(target => {
-      const t = Math.max(0, Math.min(1, ((target.x - shooter.x) * (end.x - shooter.x) + (target.y - shooter.y) * (end.y - shooter.y)) /
+      const t = Math.max(0, Math.min(1, ((target.position.x - shooter.x) * (end.x - shooter.x) + (target.position.y - shooter.y) * (end.y - shooter.y)) /
         (stats.range * stats.range)));
       const nearest = { x: shooter.x + (end.x - shooter.x) * t, y: shooter.y + (end.y - shooter.y) * t };
-      return { target, t, miss: distance(nearest, target) };
+      return { ...target, t, miss: distance(nearest, target.position) };
     })
-    .filter(hit => hit.miss <= BALANCE.player.radius && hit.t < 1 && hasLineOfSight(state, shooter, hit.target, shooter))
+    .filter(hit => hit.miss <= BALANCE.player.radius && hit.t < 1 && hasLineOfSight(state, shooter, hit.position, shooter))
     .sort((a, b) => a.t - b.t);
   const hit = targets[0];
   const turrets = visibleEffects(state, shooter.team)
@@ -274,8 +329,9 @@ function hitTarget(
   }
   if (blastRadius > 0) {
     for (const target of state.players) {
+      const position = historicalPositions?.get(target.id) ?? target;
       if (target !== hit.target && target.alive && target.team !== shooter.team &&
-        distance(target, hit.target) <= blastRadius && hasLineOfSight(state, hit.target, target)) {
+        distance(position, hit.position) <= blastRadius && hasLineOfSight(state, hit.position, position)) {
         applyDamage(state, target, baseDamage, shooter);
       }
     }
@@ -509,12 +565,18 @@ function processAbilityEffects(state: MatchState, delta: number): void {
   state.abilityEffects = state.abilityEffects.filter(effect => effect.duration > 0);
 }
 
-function demirCleave(state: MatchState, player: PlayerState, aim: Point): void {
+function demirCleave(
+  state: MatchState,
+  player: PlayerState,
+  aim: Point,
+  historicalPositions?: ReadonlyMap<string, Point>,
+): void {
   const direction = Math.atan2(aim.y - player.y, aim.x - player.x);
   for (const target of state.players) {
-    if (!target.alive || target.team === player.team || distance(player, target) > BALANCE.heroes.DEMIR.range ||
-      !hasLineOfSight(state, player, target, player)) continue;
-    const angle = Math.atan2(target.y - player.y, target.x - player.x);
+    const position = historicalPositions?.get(target.id) ?? target;
+    if (!target.alive || target.team === player.team || distance(player, position) > BALANCE.heroes.DEMIR.range ||
+      !hasLineOfSight(state, player, position, player)) continue;
+    const angle = Math.atan2(position.y - player.y, position.x - player.x);
     let difference = Math.abs(direction - angle);
     difference = Math.min(difference, Math.PI * 2 - difference);
     if (difference <= BALANCE.heroes.DEMIR.coneRadians / 2) {
@@ -523,36 +585,48 @@ function demirCleave(state: MatchState, player: PlayerState, aim: Point): void {
   }
 }
 
-function fireUmayStaff(state: MatchState, player: PlayerState, aim: Point): void {
+function fireUmayStaff(
+  state: MatchState,
+  player: PlayerState,
+  aim: Point,
+  historicalPositions?: ReadonlyMap<string, Point>,
+): void {
   const dx = aim.x - player.x;
   const dy = aim.y - player.y;
   const length = Math.hypot(dx, dy) || 1;
   const range = BALANCE.heroes.UMAY.range;
   const end = { x: player.x + dx / length * range, y: player.y + dy / length * range };
   const target = state.players
-    .filter(candidate => candidate.alive && distance(player, candidate) <= range &&
+    .map(candidate => ({ candidate, position: historicalPositions?.get(candidate.id) ?? candidate }))
+    .filter(({ candidate, position }) => candidate.alive && distance(player, position) <= range &&
       candidate !== player &&
       (candidate.team !== player.team || candidate.hp < BALANCE.heroes[candidate.hero].hp) &&
-      hasLineOfSight(state, player, candidate, player))
-    .map(candidate => {
+      hasLineOfSight(state, player, position, player))
+    .map(({ candidate, position }) => {
       const t = Math.max(0, Math.min(1,
-        ((candidate.x - player.x) * (end.x - player.x) + (candidate.y - player.y) * (end.y - player.y)) / (range * range)));
+        ((position.x - player.x) * (end.x - player.x) + (position.y - player.y) * (end.y - player.y)) / (range * range)));
       const nearest = { x: player.x + (end.x - player.x) * t, y: player.y + (end.y - player.y) * t };
-      return { candidate, t, miss: distance(nearest, candidate) };
+      return { candidate, position, t, miss: distance(nearest, position) };
     })
     .filter(hit => hit.miss <= BALANCE.player.radius && hit.t < 1)
-    .sort((a, b) => a.t - b.t)[0]?.candidate;
+    .sort((a, b) => a.t - b.t)[0];
   if (!target) return;
-  if (target.team === player.team) {
-    healPlayer(player, target, BALANCE.heroes.UMAY.heal);
+  if (target.candidate.team === player.team) {
+    healPlayer(player, target.candidate, BALANCE.heroes.UMAY.heal);
   } else {
-    const precision = distance(target, aim) <= BALANCE.player.precisionRadius;
+    const precision = distance(target.position, aim) <= BALANCE.player.precisionRadius;
     const damage = Math.ceil(BALANCE.heroes.UMAY.damage * (precision ? BALANCE.player.precisionMultiplier : 1));
-    applyDamage(state, target, damage, player, precision);
+    applyDamage(state, target.candidate, damage, player, precision);
   }
 }
 
-function fireWeapon(state: MatchState, player: PlayerState, aim: Point, damageOverride?: number): void {
+function fireWeapon(
+  state: MatchState,
+  player: PlayerState,
+  aim: Point,
+  damageOverride?: number,
+  historicalPositions?: ReadonlyMap<string, Point>,
+): void {
   player.ammo--;
   player.shotAngle = Math.atan2(aim.y - player.y, aim.x - player.x);
   player.fireCooldown = BALANCE.heroes[player.hero].fireInterval /
@@ -561,11 +635,11 @@ function fireWeapon(state: MatchState, player: PlayerState, aim: Point, damageOv
   player.shotFlash = BALANCE.feedback.muzzleFlashDuration;
   player.shotsFired++;
   if (player.hero === 'DEMIR') {
-    demirCleave(state, player, aim);
+    demirCleave(state, player, aim, historicalPositions);
     return;
   }
   if (player.hero === 'UMAY') {
-    fireUmayStaff(state, player, aim);
+    fireUmayStaff(state, player, aim, historicalPositions);
     return;
   }
   const weapon = BALANCE.heroes[player.hero];
@@ -579,7 +653,7 @@ function fireWeapon(state: MatchState, player: PlayerState, aim: Point, damageOv
     hitTarget(
       state, player,
       { x: player.x + Math.cos(angle) * weapon.range, y: player.y + Math.sin(angle) * weapon.range },
-      damageOverride, blastRadius,
+      damageOverride, blastRadius, historicalPositions,
     );
   }
 }
@@ -932,27 +1006,43 @@ function finishRound(state: MatchState, winner: Team): void {
 }
 
 export function tickGame(state: MatchState, input: PlayerInput, delta = 1 / BALANCE.tickRate): MatchState {
+  const human = state.players.find(player => player.human);
+  return tickGameWithInputs(state, new Map(human ? [[human.id, input]] : []), delta);
+}
+
+export function tickGameWithInputs(
+  state: MatchState,
+  playerInputs: ReadonlyMap<string, PlayerInput>,
+  delta = 1 / BALANCE.tickRate,
+  historicalPositionsByShooter?: ReadonlyMap<string, ReadonlyMap<string, Point>>,
+): MatchState {
   if (state.phase === 'finished') return state;
   if (state.phase === 'hero-select') {
     state.phaseTime = Math.max(0, state.phaseTime - delta);
     if (state.phaseTime === 0) confirmHeroSelection(state);
     return state;
   }
-  const human = state.players.find(player => player.human)!;
-  if (input.echo && !human.alive && !human.echoUsed && state.phase === 'active') {
-    const point = {
-      x: Math.max(1, Math.min(MARKET_MAP[0]!.length - 2, input.echo.x)),
-      y: Math.max(1, Math.min(MARKET_MAP.length - 2, input.echo.y)),
-    };
-    if (isWalkable(point.x, point.y)) {
-      const marker: EchoMarker = { ownerTeam: human.team, ...point, warning: BALANCE.echo.warning, reveal: 0 };
-      state.echoMarkers.push(marker);
-      human.echoUsed = true;
+  const actionFor = (player: PlayerState): PlayerInput => player.isBot
+    ? botInput(state, player)
+    : playerInputs.get(player.id) ?? { moveX: 0, moveY: 0, aimX: player.x, aimY: player.y };
+  if (state.phase === 'active') {
+    for (const player of state.players) {
+      const echo = playerInputs.get(player.id)?.echo;
+      if (!echo || player.alive || player.echoUsed) continue;
+      const point = {
+        x: Math.max(1, Math.min(MARKET_MAP[0]!.length - 2, echo.x)),
+        y: Math.max(1, Math.min(MARKET_MAP.length - 2, echo.y)),
+      };
+      if (isWalkable(point.x, point.y)) {
+        const marker: EchoMarker = { ownerTeam: player.team, ...point, warning: BALANCE.echo.warning, reveal: 0 };
+        state.echoMarkers.push(marker);
+        player.echoUsed = true;
+      }
     }
   }
   if (state.phase === 'active') {
     for (const player of state.players) {
-      if (!player.human && !player.alive && !player.echoUsed &&
+      if (player.isBot && !player.alive && !player.echoUsed &&
         state.players.some(teammate => teammate.alive && teammate.team === player.team)) {
         state.echoMarkers.push({ ownerTeam: player.team, x: player.x, y: player.y, warning: BALANCE.echo.warning, reveal: 0 });
         player.echoUsed = true;
@@ -963,7 +1053,7 @@ export function tickGame(state: MatchState, input: PlayerInput, delta = 1 / BALA
     state.phaseTime -= delta;
     for (const player of state.players) {
       if (!player.alive) continue;
-      const action = player.human ? input : botInput(state, player);
+      const action = actionFor(player);
       const home = spawnFor(player.team === state.attackers, 1);
       const before = { x: player.x, y: player.y };
       const beforeMove = { x: player.x, y: player.y };
@@ -1062,11 +1152,11 @@ export function tickGame(state: MatchState, input: PlayerInput, delta = 1 / BALA
   }
   state.smokeFields = state.smokeFields.filter(field => field.duration > 0);
 
-  const inputs = new Map<string, PlayerInput>();
+  const actions = new Map<string, PlayerInput>();
   for (const player of state.players) {
     if (!player.alive) continue;
-    const action = player.human ? input : botInput(state, player);
-    inputs.set(player.id, action);
+    const action = actionFor(player);
+    actions.set(player.id, action);
     player.shotReveal = Math.max(0, player.shotReveal - delta);
     player.fireCooldown = Math.max(0, player.fireCooldown - delta);
     player.shotFlash = Math.max(0, player.shotFlash - delta);
@@ -1107,19 +1197,21 @@ export function tickGame(state: MatchState, input: PlayerInput, delta = 1 / BALA
         const fraction = Math.min(1, player.weaponCharge / chargeTime);
         const damage = BALANCE.heroes.VEGA.damage +
           (BALANCE.heroes.VEGA.maxDamage - BALANCE.heroes.VEGA.damage) * fraction;
-        fireWeapon(state, player, { x: action.aimX, y: action.aimY }, damage);
+        fireWeapon(state, player, { x: action.aimX, y: action.aimY }, damage,
+          historicalPositionsByShooter?.get(player.id));
         player.weaponCharge = 0;
       }
     } else if (action.fire && player.reload === 0 && player.fireCooldown === 0 &&
       player.ammo > 0 && player.blind === 0 && player.stunned === 0 && player.shieldTime === 0) {
-      fireWeapon(state, player, { x: action.aimX, y: action.aimY });
+      fireWeapon(state, player, { x: action.aimX, y: action.aimY }, undefined,
+        historicalPositionsByShooter?.get(player.id));
     }
   }
 
   processAbilityEffects(state, delta);
 
   for (const player of state.players) {
-    const action = inputs.get(player.id);
+    const action = actions.get(player.id);
     if (!player.alive || !action) continue;
     if (state.core.status === 'dropped' && player.team === state.attackers &&
       distance(player, state.core) <= BALANCE.core.pickupRange) {

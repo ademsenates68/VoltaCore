@@ -1,20 +1,31 @@
 import { applicationDefault, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
-import { getRankedProgress, recordOnlineMatch, type MatchMode } from '../src/shared/progression-store';
+import {
+  getRankedProgress,
+  recordOnlineMatch,
+  type MatchMode,
+  type MatchParticipant,
+} from '../src/shared/progression-store';
 
 export interface VerifiedOnlineIdentity {
   uid: string;
   nickname: string;
   accountLevel?: number;
   rankTierIndex?: number;
+  rankedCooldownUntil?: number;
 }
 
 export interface PartyForQueue {
   id: string;
   leaderUid: string;
   memberUids: string[];
-  progression?: Array<{ uid: string; accountLevel: number; rankTierIndex: number }>;
+  progression?: Array<{
+    uid: string;
+    accountLevel: number;
+    rankTierIndex: number;
+    rankedCooldownUntil?: number;
+  }>;
 }
 
 function configuredAdminApp() {
@@ -43,6 +54,7 @@ export async function verifyOnlineIdentity(idToken: string): Promise<VerifiedOnl
     nickname,
     accountLevel: progression.accountLevel,
     rankTierIndex: progression.tierIndex,
+    rankedCooldownUntil: progression.rankedCooldownUntil,
   };
 }
 
@@ -57,7 +69,12 @@ export async function loadPartyForQueue(partyId: string): Promise<PartyForQueue 
     !value.memberUids.every(uid => typeof uid === 'string')) return undefined;
   const progression = await Promise.all(value.memberUids.map(async uid => {
     const memberProgress = await getRankedProgress(getFirestore(app), uid);
-    return { uid, accountLevel: memberProgress.accountLevel, rankTierIndex: memberProgress.tierIndex };
+    return {
+      uid,
+      accountLevel: memberProgress.accountLevel,
+      rankTierIndex: memberProgress.tierIndex,
+      rankedCooldownUntil: memberProgress.rankedCooldownUntil,
+    };
   }));
   return { id: snapshot.id, leaderUid: value.leaderUid, memberUids: value.memberUids, progression };
 }
@@ -65,7 +82,7 @@ export async function loadPartyForQueue(partyId: string): Promise<PartyForQueue 
 export async function persistMatchHistory(
   matchId: string,
   score: { sun: number; moon: number },
-  participants: Array<{ uid: string; team: 'sun' | 'moon'; hero?: string; abandoned?: boolean }>,
+  participants: MatchParticipant[],
   mode: MatchMode = 'custom',
   mvpUid?: string,
 ): Promise<void> {

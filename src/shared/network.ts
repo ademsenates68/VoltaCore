@@ -53,4 +53,4 @@ export type ServerMessage =
   | { version: 1; type: 'match.start'; playerId: string; roomCode?: string; state: MatchState }
   | { version: 1; type: 'snapshot'; state: MatchState; ackSequence: number; serverTime: number }
   | { version: 1; type: 'session.resumed'; playerId: string; roomCode?: string; state?: MatchState }
-  | { version: 1; type: 'error'; code: string };
+  | { version: 1; type: 'error'; code: string; retryAfterMs?: number };

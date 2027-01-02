@@ -48,6 +48,9 @@ export interface PlayerState {
   shotsFired: number;
   matchDamageDealt: number;
   matchEliminations: number;
+  matchObjectiveActions: number;
+  matchEchoReveals: number;
+  matchHealing: number;
   iceTrapsPlaced: number;
   ultimateUsedThisRound: boolean;
   reviveTargetId?: string;
@@ -66,6 +69,7 @@ export type FieldKind = 'smoke' | 'toxic' | 'blackout' | 'trap' | 'wall' | 'turr
 
 export interface EchoMarker {
   ownerTeam: Team;
+  ownerId?: string;
   x: number;
   y: number;
   warning: number;

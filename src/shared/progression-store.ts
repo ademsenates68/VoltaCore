@@ -3,6 +3,7 @@ import {
   FieldValue,
   Timestamp,
   type Firestore,
+  type QueryDocumentSnapshot,
 } from 'firebase-admin/firestore';
 import {
   COSMETIC_CATALOG,
@@ -10,7 +11,9 @@ import {
   DAILY_QUEST_REWARD,
   MASTERY_MATCH_POINTS,
   MASTERY_WIN_BONUS,
+  rankedAbandonCooldownMs,
   RANKED_MMR_START,
+  activeDailyQuestIds,
   accountLevel,
   applyRankedRp,
   currentSeason,
@@ -34,6 +37,13 @@ export interface MatchParticipant {
   team: MatchTeam;
   hero?: string;
   abandoned?: boolean;
+  stats?: {
+    kills?: number;
+    objectives?: number;
+    echoReveals?: number;
+    damage?: number;
+    healing?: number;
+  };
 }
 
 export interface OnlineMatchResult {
@@ -50,6 +60,7 @@ export interface RankedProgress {
   mmr: number;
   seasonId: string;
   tierIndex: number;
+  rankedCooldownUntil: number;
 }
 
 function ledgerId(uid: string, key: string): string {
@@ -62,21 +73,41 @@ function dayId(date: Date): string {
 
 function questProgress(
   existing: Record<string, unknown> | undefined,
+  activeQuestIds: readonly DailyQuestId[],
   won: boolean,
+  stats: MatchParticipant['stats'],
 ): { progress: Record<string, number>; claimed: Record<string, boolean> } {
   const rawProgress = existing?.progress;
   const rawClaimed = existing?.claimed;
   const progress: Record<string, number> = {};
   const claimed: Record<string, boolean> = {};
-  for (const quest of DAILY_QUESTS) {
+  const increments = {
+    matches: 1,
+    wins: won ? 1 : 0,
+    kills: Math.max(0, Math.floor(stats?.kills ?? 0)),
+    objectives: Math.max(0, Math.floor(stats?.objectives ?? 0)),
+    echoReveals: Math.max(0, Math.floor(stats?.echoReveals ?? 0)),
+    damage: Math.max(0, Math.floor(stats?.damage ?? 0)),
+    healing: Math.max(0, Math.floor(stats?.healing ?? 0)),
+  };
+  for (const quest of DAILY_QUESTS.filter(item => activeQuestIds.includes(item.id))) {
     const prior = typeof rawProgress === 'object' && rawProgress !== null
       ? Number((rawProgress as Record<string, unknown>)[quest.id] ?? 0) : 0;
-    progress[quest.id] = Math.min(quest.target, Math.max(0, Number.isFinite(prior) ? prior : 0) +
-      (quest.kind === 'complete' || won ? 1 : 0));
+    progress[quest.id] = Math.min(quest.target,
+      Math.max(0, Number.isFinite(prior) ? prior : 0) + increments[quest.kind]);
     claimed[quest.id] = typeof rawClaimed === 'object' && rawClaimed !== null
       ? (rawClaimed as Record<string, unknown>)[quest.id] === true : false;
   }
   return { progress, claimed };
+}
+
+function activeQuestIdsFor(date: Date, stored: unknown): DailyQuestId[] {
+  if (Array.isArray(stored)) {
+    const valid = stored.filter((id): id is DailyQuestId =>
+      DAILY_QUESTS.some(quest => quest.id === id));
+    if (valid.length === 3 && new Set(valid).size === 3) return valid;
+  }
+  return activeDailyQuestIds(date);
 }
 
 export async function getRankedProgress(db: Firestore, uid: string, now = new Date()): Promise<RankedProgress> {
@@ -94,6 +125,8 @@ export async function getRankedProgress(db: Firestore, uid: string, now = new Da
     const previousRp = Math.max(0, Number(ranked.get('totalRp') ?? 0));
     const totalRp = previousSeason === seasonId ? previousRp : resetSeasonRp(previousRp);
     const mmr = Math.max(0, Math.floor(Number(ranked.get('mmr') ?? RANKED_MMR_START)));
+    const cooldown = ranked.get('cooldownUntil');
+    const rankedCooldownUntil = cooldown instanceof Timestamp ? cooldown.toMillis() : 0;
     if (!ranked.exists || previousSeason !== seasonId) {
       transaction.set(rankRef, {
         totalRp,
@@ -108,6 +141,7 @@ export async function getRankedProgress(db: Firestore, uid: string, now = new Da
       mmr,
       seasonId,
       tierIndex: rankPosition(totalRp).tierIndex,
+      rankedCooldownUntil,
     };
   });
 }
@@ -159,6 +193,7 @@ export async function recordOnlineMatch(db: Firestore, input: OnlineMatchResult,
       return {
         totalRp,
         mmr: Math.max(0, Math.floor(Number(entry.rankedSnapshot.get('mmr') ?? RANKED_MMR_START))),
+        abandonCount: Math.max(0, Math.floor(Number(entry.rankedSnapshot.get('abandonCount') ?? 0))),
       };
     });
     const teamAverage: Record<MatchTeam, number> = { sun: 0, moon: 0 };
@@ -177,7 +212,8 @@ export async function recordOnlineMatch(db: Firestore, input: OnlineMatchResult,
       const existingCoins = Math.max(0, Math.floor(Number(entry.walletSnapshot.get('coins') ?? 0)));
       const experience = Math.max(0, Number(entry.profileSnapshot.get('experience') ?? 0)) +
         onlineMatchXpReward({ humanCount: snapshots.length, won });
-      const quests = questProgress(entry.questSnapshot.data(), won);
+      const activeQuestIds = activeQuestIdsFor(now, entry.questSnapshot.get('activeQuestIds'));
+      const quests = questProgress(entry.questSnapshot.data(), activeQuestIds, won, participant.stats);
       const nextRp = input.mode === 'ranked'
         ? applyRankedRp(rankInputs[index]!.totalRp, rankedRpDelta({
           won,
@@ -188,6 +224,12 @@ export async function recordOnlineMatch(db: Firestore, input: OnlineMatchResult,
       const nextMmr = input.mode === 'ranked'
         ? updateEloMmr(rankInputs[index]!.mmr, teamAverage[participant.team === 'sun' ? 'moon' : 'sun'], won ? 1 : 0)
         : rankInputs[index]!.mmr;
+      const abandonCount = input.mode === 'ranked' && participant.abandoned
+        ? rankInputs[index]!.abandonCount + 1
+        : rankInputs[index]!.abandonCount;
+      const cooldownUntil = input.mode === 'ranked' && participant.abandoned
+        ? Timestamp.fromDate(new Date(now.getTime() + rankedAbandonCooldownMs(abandonCount)))
+        : undefined;
       const rank = rankPosition(nextRp);
       transaction.set(entry.profile, {
         experience,
@@ -198,6 +240,7 @@ export async function recordOnlineMatch(db: Firestore, input: OnlineMatchResult,
         totalRp: nextRp,
         mmr: nextMmr,
         seasonId,
+        ...(cooldownUntil ? { abandonCount, cooldownUntil } : {}),
         updatedAt: FieldValue.serverTimestamp(),
       }, { merge: true });
       transaction.set(entry.wallet, {
@@ -214,6 +257,7 @@ export async function recordOnlineMatch(db: Firestore, input: OnlineMatchResult,
       });
       transaction.set(entry.quests, {
         day,
+        activeQuestIds,
         progress: quests.progress,
         claimed: quests.claimed,
         updatedAt: FieldValue.serverTimestamp(),
@@ -286,6 +330,8 @@ export async function claimDailyQuest(
       }
       return { coins: Math.max(0, Number(wallet.get('coins') ?? 0)), alreadyClaimed: true };
     }
+    const activeQuestIds = activeQuestIdsFor(now, questSnapshot.get('activeQuestIds'));
+    if (!activeQuestIds.includes(questId)) throw new Error('quest_not_active');
     const progress = questSnapshot.get(`progress.${questId}`);
     const claimed = questSnapshot.get(`claimed.${questId}`) === true;
     if (claimed || Number(progress ?? 0) < quest.target) throw new Error('quest_not_claimable');
@@ -301,6 +347,43 @@ export async function claimDailyQuest(
       createdAt: FieldValue.serverTimestamp(),
     });
     return { coins, alreadyClaimed: false };
+  });
+}
+
+export async function rerollDailyQuest(
+  db: Firestore,
+  uid: string,
+  questId: DailyQuestId,
+  now = new Date(),
+): Promise<{ questId: DailyQuestId; replacementId: DailyQuestId }> {
+  const questRef = db.collection('quests').doc(uid).collection('days').doc(dayId(now));
+  return db.runTransaction(async transaction => {
+    const snapshot = await transaction.get(questRef);
+    const activeQuestIds = activeQuestIdsFor(now, snapshot.get('activeQuestIds'));
+    if (!activeQuestIds.includes(questId)) throw new Error('quest_not_active');
+    if (snapshot.get('rerollUsed') === true) throw new Error('quest_reroll_used');
+    if (snapshot.get(`claimed.${questId}`) === true) throw new Error('quest_already_claimed');
+    const replacement = DAILY_QUESTS.find(quest => !activeQuestIds.includes(quest.id));
+    if (!replacement) throw new Error('quest_reroll_unavailable');
+    const progress = snapshot.get('progress');
+    const claimed = snapshot.get('claimed');
+    const nextProgress = typeof progress === 'object' && progress !== null
+      ? { ...(progress as Record<string, unknown>) } : {};
+    const nextClaimed = typeof claimed === 'object' && claimed !== null
+      ? { ...(claimed as Record<string, unknown>) } : {};
+    delete nextProgress[questId];
+    delete nextClaimed[questId];
+    nextProgress[replacement.id] = 0;
+    nextClaimed[replacement.id] = false;
+    transaction.set(questRef, {
+      day: dayId(now),
+      activeQuestIds: activeQuestIds.map(id => id === questId ? replacement.id : id),
+      progress: nextProgress,
+      claimed: nextClaimed,
+      rerollUsed: true,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+    return { questId, replacementId: replacement.id };
   });
 }
 
@@ -353,13 +436,15 @@ export async function purchaseCosmetic(
 export async function progressionSummary(db: Firestore, uid: string, now = new Date()) {
   const progress = await getRankedProgress(db, uid, now);
   const day = dayId(now);
-  const [wallet, questSnapshot, inventory, mastery] = await Promise.all([
+  const [wallet, questSnapshot, inventory, mastery, seasonRewards] = await Promise.all([
     db.collection('wallets').doc(uid).get(),
     db.collection('quests').doc(uid).collection('days').doc(day).get(),
     db.collection('inventory').doc(uid).get(),
     db.collection('users').doc(uid).collection('mastery').get(),
+    db.collection('users').doc(uid).collection('seasonRewards').get(),
   ]);
   const rank = rankPosition(progress.totalRp);
+  const activeQuestIds = activeQuestIdsFor(now, questSnapshot.get('activeQuestIds'));
   return {
     accountLevel: progress.accountLevel,
     totalRp: progress.totalRp,
@@ -367,7 +452,8 @@ export async function progressionSummary(db: Firestore, uid: string, now = new D
     tierIndex: progress.tierIndex,
     rank,
     coins: Math.max(0, Number(wallet.get('coins') ?? 0)),
-    quests: DAILY_QUESTS.map(quest => ({
+    rerollUsed: questSnapshot.get('rerollUsed') === true,
+    quests: DAILY_QUESTS.filter(quest => activeQuestIds.includes(quest.id)).map(quest => ({
       id: quest.id,
       target: quest.target,
       progress: Math.max(0, Number(questSnapshot.get(`progress.${quest.id}`) ?? 0)),
@@ -381,8 +467,59 @@ export async function progressionSummary(db: Firestore, uid: string, now = new D
       points: Math.max(0, Number(document.get('points') ?? 0)),
       badge: masteryBadge(Math.max(0, Number(document.get('points') ?? 0))),
     })),
+    seasonRewards: seasonRewards.docs.map(document => ({
+      seasonId: document.id,
+      cosmeticId: String(document.get('cosmeticId') ?? ''),
+      rank: String(document.get('rank') ?? ''),
+    })),
   };
 }
+
+export async function awardSeasonRewards(db: Firestore, seasonId: string): Promise<number> {
+  if (!/^\d{4}-\d{2}$/.test(seasonId)) throw new Error('invalid_season_id');
+  const entries = db.collection('leaderboards').doc(seasonId).collection('entries');
+  let cursor: QueryDocumentSnapshot | undefined;
+  let awardedCount = 0;
+  while (true) {
+    const baseQuery = entries.orderBy('totalRp', 'desc').limit(400);
+    const page = await (cursor ? baseQuery.startAfter(cursor) : baseQuery).get();
+    for (const entry of page.docs) {
+      const uid = entry.id;
+      const totalRp = Math.max(0, Number(entry.get('totalRp') ?? 0));
+      const rank = rankPosition(totalRp);
+      const cosmeticId = `season-frame-${seasonId}-tier-${rank.tierIndex}`;
+      const rewardRef = db.collection('users').doc(uid).collection('seasonRewards').doc(seasonId);
+      const ledgerRef = db.collection('economyLedger').doc(ledgerId(uid, `season-reward:${seasonId}`));
+      const created = await db.runTransaction(async transaction => {
+        const [reward, ledger] = await Promise.all([
+          transaction.get(rewardRef),
+          transaction.get(ledgerRef),
+        ]);
+        if (reward.exists || ledger.exists) return false;
+        transaction.create(rewardRef, {
+          seasonId,
+          cosmeticId,
+          rank: rank.tier,
+          totalRp,
+          awardedAt: FieldValue.serverTimestamp(),
+        });
+        transaction.create(ledgerRef, {
+          uid,
+          operation: 'season-reward',
+          idempotencyKey: `season-reward:${seasonId}`,
+          itemId: cosmeticId,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+        return true;
+      });
+      if (created) awardedCount++;
+    }
+    if (page.size < 400) break;
+    cursor = page.docs[page.docs.length - 1];
+  }
+  return awardedCount;
+}
+
 export async function seasonLeaderboard(db: Firestore, now = new Date()) {
   const seasonId = currentSeason(now);
   const entries = await db.collection('leaderboards').doc(seasonId).collection('entries')

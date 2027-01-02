@@ -17,6 +17,7 @@ import { createGameServer } from '../server/game-server';
 import type { ServerMessage } from '../src/shared/network';
 import { persistMatchHistory, verifyOnlineIdentity } from '../server/firebase-admin';
 import { currentSeason, dailyQuestDay } from '../src/shared/progression';
+import { awardSeasonRewards } from '../src/shared/progression-store';
 
 const emulatorAvailable = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
 const projectId = 'demo-volta-core';
@@ -198,45 +199,79 @@ describe.skipIf(!emulatorAvailable)('Firebase account backend', () => {
       await prepareAccount(aliceProgress, 'StageFiveAlice');
       await prepareAccount(bobProgress, 'StageFiveBob');
       const participants = [
-        { uid: aliceProgress.uid, team: 'sun' as const, hero: 'KOR' },
+        {
+          uid: aliceProgress.uid,
+          team: 'sun' as const,
+          hero: 'KOR',
+          stats: { kills: 5, objectives: 2, echoReveals: 3, damage: 500, healing: 300 },
+        },
         { uid: bobProgress.uid, team: 'moon' as const, hero: 'SIS' },
       ];
       await Promise.all([
         persistMatchHistory('stage5-match-one', { sun: 5, moon: 2 }, participants, 'casual'),
         persistMatchHistory('stage5-match-one', { sun: 5, moon: 2 }, participants, 'casual'),
       ]);
-      await persistMatchHistory('stage5-match-two', { sun: 2, moon: 5 }, participants, 'custom');
+      await persistMatchHistory('stage5-match-two', { sun: 5, moon: 2 }, participants, 'custom');
       await persistMatchHistory('stage5-match-three', { sun: 1, moon: 5 }, participants, 'casual');
       await persistMatchHistory('stage5-one-human', { sun: 5, moon: 0 }, [
-        { uid: aliceProgress.uid, team: 'sun', hero: 'KOR' },
+        {
+          uid: aliceProgress.uid,
+          team: 'sun',
+          hero: 'KOR',
+          stats: { kills: 50, objectives: 20, echoReveals: 30, damage: 5000, healing: 3000 },
+        },
       ], 'custom');
 
       const summary = await callProgression<{
         coins: number;
         accountLevel: number;
-        quests: Array<{ id: string; progress: number; claimed: boolean }>;
+        rerollUsed: boolean;
+        quests: Array<{ id: string; target: number; progress: number; claimed: boolean }>;
         mastery: Array<{ hero: string; points: number; badge: string }>;
       }>(aliceProgress, { action: 'summary' });
-      expect(summary.coins).toBe(110);
+      expect(summary.coins).toBe(130);
       expect(summary.accountLevel).toBe(1);
-      expect(summary.quests.map(quest => quest.progress)).toEqual([1, 1, 3]);
-      expect(summary.mastery).toContainEqual({ hero: 'KOR', points: 35, badge: 'none' });
+      expect(summary.quests).toHaveLength(3);
+      expect(summary.quests.every(quest => quest.progress === quest.target)).toBe(true);
+      expect(summary.rerollUsed).toBe(false);
+      expect(summary.mastery).toContainEqual({ hero: 'KOR', points: 40, badge: 'none' });
       const profile = await getFirestore(adminApp).collection('profiles').doc(aliceProgress.uid).get();
-      expect(profile.get('experience')).toBe(220);
+      expect(profile.get('experience')).toBe(260);
 
       const day = dailyQuestDay();
-      const questClaims = await Promise.all(['complete-one', 'win-one', 'complete-three'].map(questId =>
+      const questClaims = await Promise.all(summary.quests.map(quest =>
         callProgression(aliceProgress, {
           action: 'claimQuest',
-          questId,
-          idempotencyKey: `quest:${day}:${questId}`,
+          questId: quest.id,
+          idempotencyKey: `quest:${day}:${quest.id}`,
         })));
       expect(questClaims).toHaveLength(3);
+      const firstQuestId = summary.quests[0]!.id;
       await expect(callProgression(aliceProgress, {
         action: 'claimQuest',
-        questId: 'complete-one',
-        idempotencyKey: `quest:${day}:complete-one`,
-      })).resolves.toMatchObject({ alreadyClaimed: true, coins: 410 });
+        questId: firstQuestId,
+        idempotencyKey: `quest:${day}:${firstQuestId}`,
+      })).resolves.toMatchObject({ alreadyClaimed: true, coins: 430 });
+
+      const bobQuests = await callProgression<{
+        rerollUsed: boolean;
+        quests: Array<{ id: string; claimed: boolean }>;
+      }>(bobProgress, { action: 'summary' });
+      const rerolled = await callProgression<{ questId: string; replacementId: string }>(bobProgress, {
+        action: 'rerollQuest',
+        questId: bobQuests.quests[0]!.id,
+      });
+      expect(rerolled.questId).not.toBe(rerolled.replacementId);
+      const bobAfterReroll = await callProgression<{ rerollUsed: boolean; quests: Array<{ id: string }> }>(
+        bobProgress,
+        { action: 'summary' },
+      );
+      expect(bobAfterReroll.rerollUsed).toBe(true);
+      expect(bobAfterReroll.quests.map(quest => quest.id)).toContain(rerolled.replacementId);
+      await expect(callProgression(bobProgress, {
+        action: 'rerollQuest',
+        questId: bobAfterReroll.quests[0]!.id,
+      })).rejects.toMatchObject({ code: 'functions/failed-precondition' });
 
       const wallet = getFirestore(adminApp).collection('wallets').doc(aliceProgress.uid);
       await wallet.set({ coins: 1500 });
@@ -284,6 +319,7 @@ describe.skipIf(!emulatorAvailable)('Firebase account backend', () => {
         uid: player.uid,
         team: index < 3 ? 'sun' as const : 'moon' as const,
         hero: ['KOR', 'SIS', 'UMAY', 'ATMACA', 'VEGA', 'BORA'][index],
+        abandoned: index === 5,
       }));
       await Promise.all([
         persistMatchHistory('stage5-ranked-match', { sun: 5, moon: 2 }, participants, 'ranked', players[3]!.uid),
@@ -291,8 +327,13 @@ describe.skipIf(!emulatorAvailable)('Firebase account backend', () => {
       ]);
       const winnerRank = await rankCollection.doc(players[0]!.uid).get();
       const mvpLossRank = await rankCollection.doc(players[3]!.uid).get();
+      const abandonedRank = await rankCollection.doc(players[5]!.uid).get();
       expect(winnerRank.data()).toMatchObject({ totalRp: 25, mmr: 1016, seasonId });
       expect(mvpLossRank.data()).toMatchObject({ totalRp: 75, mmr: 984, seasonId });
+      expect(abandonedRank.get('abandonCount')).toBe(1);
+      expect(Number(abandonedRank.get('cooldownUntil')?.toMillis())).toBeGreaterThan(Date.now());
+      const verifiedAbandoner = await verifyOnlineIdentity(await players[5]!.auth.currentUser!.getIdToken());
+      expect(verifiedAbandoner?.rankedCooldownUntil).toBeGreaterThan(Date.now());
 
       const summary = await callProgression<Record<string, unknown>>(players[3]!, { action: 'summary' });
       expect(summary).not.toHaveProperty('mmr');
@@ -303,6 +344,25 @@ describe.skipIf(!emulatorAvailable)('Firebase account backend', () => {
       }>(players[0]!, { action: 'leaderboard' });
       expect(leaderboard.seasonId).toBe(seasonId);
       expect(leaderboard.entries).toContainEqual(expect.objectContaining({ nickname: 'RankedPilot3', totalRp: 75 }));
+
+      const priorSeason = '2026-12';
+      const previousEntries = getFirestore(adminApp).collection('leaderboards').doc(priorSeason).collection('entries');
+      await Promise.all(players.map((player, index) =>
+        previousEntries.doc(player.uid).set({
+          uid: player.uid,
+          nickname: `RankedPilot${index}`,
+          totalRp: index * 100,
+          rank: 'Çaylak',
+          seasonId: priorSeason,
+        })));
+      expect(await awardSeasonRewards(getFirestore(adminApp), priorSeason)).toBe(6);
+      expect(await awardSeasonRewards(getFirestore(adminApp), priorSeason)).toBe(0);
+      const seasonReward = await getFirestore(adminApp).collection('users').doc(players[0]!.uid)
+        .collection('seasonRewards').doc(priorSeason).get();
+      expect(seasonReward.data()).toMatchObject({
+        seasonId: priorSeason,
+        cosmeticId: 'season-frame-2026-12-tier-0',
+      });
     } finally {
       await Promise.all(players.map(async player => {
         await call(player, { action: 'deleteAccount', confirmation: 'DELETE' });

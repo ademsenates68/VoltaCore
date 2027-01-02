@@ -9,13 +9,16 @@ import {
 } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
 import { HttpsError, onCall, type CallableRequest } from 'firebase-functions/v2/https';
+import { onSchedule } from 'firebase-functions/v2/scheduler';
 import {
+  awardSeasonRewards,
   claimDailyQuest,
   progressionSummary,
   purchaseCosmetic,
+  rerollDailyQuest,
   seasonLeaderboard,
 } from '../../src/shared/progression-store';
-import { DAILY_QUESTS, validIdempotencyKey } from '../../src/shared/progression';
+import { DAILY_QUESTS, previousSeason, validIdempotencyKey } from '../../src/shared/progression';
 
 initializeApp();
 const db = getFirestore();
@@ -654,6 +657,29 @@ export const progressionAction = onCall(async request => {
       if (error instanceof Error && error.message === 'quest_not_claimable') {
         throw new HttpsError('failed-precondition', 'This quest is not ready to claim.');
       }
+      if (error instanceof Error && error.message === 'quest_not_active') {
+        throw new HttpsError('invalid-argument', 'This quest is not active today.');
+      }
+      throw error;
+    }
+  }
+  if (action === 'rerollQuest') {
+    const questId = data.questId;
+    if (typeof questId !== 'string' || !DAILY_QUESTS.some(quest => quest.id === questId)) {
+      throw new HttpsError('invalid-argument', 'Invalid daily quest.');
+    }
+    try {
+      return await rerollDailyQuest(db, uid, questId as typeof DAILY_QUESTS[number]['id']);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'quest_reroll_used') {
+        throw new HttpsError('failed-precondition', 'The daily quest reroll was already used.');
+      }
+      if (error instanceof Error && error.message === 'quest_already_claimed') {
+        throw new HttpsError('failed-precondition', 'A claimed quest cannot be rerolled.');
+      }
+      if (error instanceof Error && error.message === 'quest_not_active') {
+        throw new HttpsError('invalid-argument', 'This quest is not active today.');
+      }
       throw error;
     }
   }
@@ -681,3 +707,12 @@ export const progressionAction = onCall(async request => {
   }
   throw new HttpsError('invalid-argument', 'Unknown progression operation.');
 });
+
+export const settleSeasonRewards = onSchedule(
+  { schedule: '5 0 1 * *', timeZone: 'UTC' },
+  async () => {
+    const now = new Date();
+    const seasonId = previousSeason(now);
+    await awardSeasonRewards(db, seasonId);
+  },
+);

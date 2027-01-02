@@ -144,9 +144,11 @@ Status: implemented; the Stage 5 local emulator gate passed. Firebase production
 - Added one typed source for rank divisions, RP transitions/demotion, monthly season reset, hidden Elo MMR, level XP, Coins, daily reset, mastery thresholds, and cosmetic catalog. The rules follow `GAME_SPEC.md`: eligible online wins/losses award 100/60 XP, each level requires 300 XP, and level 5 requires 1200 XP.
 - Ranked identity requires server-read level 5. Ranked parties are checked against trusted profile levels and tier indices; tier spread is capped at two. Ranked matches start only with six human queue members and never use the casual queue's bot fill. Waiting reports elapsed time and says the estimate is unavailable.
 - Ranked outcomes and current-season leaderboard entries are written server-side. The client summary omits MMR. RP uses +25 win, -18 loss, +5 MVP and -30 abandonment; division demotion lands at 75 RP and RP cannot go below zero. Monthly reset halves RP with floor.
-- Eligible online matches with at least two human participants award 50 Coins for a win or 30 for a loss. Offline and one-human bot matches earn no XP, Coins, quest progress, or mastery. Three daily quests pay 100 Coins each and reset at midnight in Europe/Istanbul.
+- Eligible online matches with at least two human participants award 50 Coins for a win or 30 for a loss. Offline and one-human bot matches earn no XP, Coins, quest progress, or mastery. Three tasks are selected from the seven defined quests each day at midnight in Europe/Istanbul; each pays 100 Coins, and one unclaimed quest can be rerolled per day. Kill, objective, Echo reveal, damage, and healing progress is taken from authoritative simulation counters.
 - The shop contains 16 hero skins, four trails, six emotes, and four frames, priced 500–1500 Coins. Purchases are transactional; no real-money purchase path exists. Hero mastery grants 10 points per eligible match and 5 for a win, with badges at 100/300/700.
-- Match results, quest claims, and purchases use transactionally checked idempotency ledgers. Emulator tests replayed a simultaneous match result, quest claim, and cosmetic purchase; they verified single rewards, expected wallet balances, XP, mastery, RP/MMR, and leaderboard projection.
+- A monthly UTC scheduled Function settles the ended season leaderboard and awards one tier-coded cosmetic entitlement per ranked participant. Season-reward documents and ledger entries are written in one transaction, so rerunning settlement is safe.
+- An explicit in-match ranked exit applies the RP leave penalty and increments a server-side abandon count. Queue cooldown doubles from 30 seconds and caps at 10 minutes; the server rejects solo and party ranked joins during the cooldown and returns the remaining wait. Socket disconnect/reconnect flow does not set the intentional-abandon flag.
+- Match results, quest claims, purchases, and season rewards use transactionally checked idempotency ledgers. Emulator tests replayed match results, quest claims, cosmetic purchases, and season settlement; they verified single rewards, expected wallet balances, XP, mastery, RP/MMR, leaderboard projection, season rewards, and ranked cooldown.
 - Shared progression storage now resolves Firebase Admin from the runtime that owns the supplied Firestore instance. The emulator test had exposed that loading the same helper from two separate Admin SDK installations made server-timestamp transforms incompatible; the shared source fixed that boundary.
 
 ### Stage 5 gate checklist
@@ -155,14 +157,14 @@ Status: implemented; the Stage 5 local emulator gate passed. Firebase production
 - [x] Server RP, hidden Elo MMR, rank limits/demotion, monthly reset, and season leaderboard are implemented and covered by tests.
 - [x] Casual/custom online rewards require at least two humans; offline and one-human bot matches produce no progression rewards.
 - [x] Three daily missions, 100-Coin claims, the 500–1500 Coin cosmetic shop, cosmetic purchase, and hero mastery are server-owned.
-- [x] Concurrent/replayed match results, quest claims, and purchases do not award value twice; the Firestore emulator validates the transactional behavior.
+- [x] The full seven-task daily quest pool, one-reroll-per-day limit, event counters, scheduled season-cosmetic settlement, and capped ranked-abandonment cooldown are implemented and covered by tests.
+- [x] Concurrent/replayed match results, quest claims, purchases, and season rewards do not award value twice; the Firestore emulator validates the transactional behavior.
 - [x] `npm run test:firebase` — passed against isolated Auth, Firestore, and Functions emulators (2 files, 6 tests).
-- [x] `npm test -- --run` — passed (6 files, 48 passed; 6 emulator-only tests skipped outside emulator mode).
+- [x] `npm test -- --run` — passed (6 files, 49 passed; 6 emulator-only tests skipped outside emulator mode).
 - [x] `npm run typecheck`, `npm run build`, and `npm run build:functions` — passed. Vite retains the existing dynamically loaded Phaser chunk-size advisory.
 
 ### Known limitations and manual checks
 
 - No live Firebase project, Google OAuth, production deployment, or real online match has been exercised; provider flags remain off without explicit configuration.
-- The three active daily quests are the current simple match-completion/win set. The full quest pool and once-per-day reroll described in the extended gameplay reference are not implemented.
-- Seasonal cosmetic reward distribution and repeated-ranked-abandonment cooldown are not implemented.
+- Emulator tests invoke season settlement directly and verify idempotency; the deployed Cloud Scheduler trigger and production runtime have not been exercised without a Firebase project.
 - Production runtime verification and physical phone testing remain outstanding as recorded above.

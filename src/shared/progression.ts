@@ -13,6 +13,8 @@ export const MIN_HUMANS_FOR_ONLINE_REWARD = 2;
 export const MASTERY_MATCH_POINTS = 10;
 export const MASTERY_WIN_BONUS = 5;
 export const MASTERY_BADGE_THRESHOLDS = [100, 300, 700] as const;
+export const RANKED_ABANDON_COOLDOWN_BASE_MS = 30_000;
+export const RANKED_ABANDON_COOLDOWN_MAX_MS = 600_000;
 
 export type RankTier = typeof RANK_TIERS[number];
 export type RankDivision = typeof RANK_DIVISIONS[number];
@@ -57,12 +59,24 @@ export const COSMETIC_CATALOG: readonly CosmeticItem[] = [
 ];
 
 export const DAILY_QUESTS = [
-  { id: 'complete-one', kind: 'complete', target: 1 },
-  { id: 'win-one', kind: 'win', target: 1 },
-  { id: 'complete-three', kind: 'complete', target: 3 },
+  { id: 'complete-three', kind: 'matches', target: 3 },
+  { id: 'win-two', kind: 'wins', target: 2 },
+  { id: 'kill-five', kind: 'kills', target: 5 },
+  { id: 'objective-two', kind: 'objectives', target: 2 },
+  { id: 'echo-reveal-three', kind: 'echoReveals', target: 3 },
+  { id: 'damage-500', kind: 'damage', target: 500 },
+  { id: 'heal-300', kind: 'healing', target: 300 },
 ] as const;
 
 export type DailyQuestId = typeof DAILY_QUESTS[number]['id'];
+
+export function activeDailyQuestIds(date: Date = new Date()): DailyQuestId[] {
+  const [year, month, day] = dailyQuestDay(date).split('-').map(Number);
+  const dayNumber = Math.floor(Date.UTC(year!, month! - 1, day!) / 86_400_000);
+  const start = ((dayNumber % DAILY_QUESTS.length) + DAILY_QUESTS.length) % DAILY_QUESTS.length;
+  return Array.from({ length: 3 }, (_, index) =>
+    DAILY_QUESTS[(start + index) % DAILY_QUESTS.length]!.id);
+}
 
 export function rankPosition(totalRp: number): RankPosition {
   const rp = Math.max(0, Math.floor(Number.isFinite(totalRp) ? totalRp : 0));
@@ -82,6 +96,17 @@ export function rankPosition(totalRp: number): RankPosition {
 
 export function currentSeason(date: Date = new Date()): string {
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+export function previousSeason(date: Date = new Date()): string {
+  return currentSeason(new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - 1, 1)));
+}
+
+export function rankedAbandonCooldownMs(abandonCount: number): number {
+  const count = Math.max(0, Math.floor(Number.isFinite(abandonCount) ? abandonCount : 0));
+  if (count === 0) return 0;
+  return Math.min(RANKED_ABANDON_COOLDOWN_MAX_MS,
+    RANKED_ABANDON_COOLDOWN_BASE_MS * 2 ** (count - 1));
 }
 
 export function resetSeasonRp(totalRp: number): number {

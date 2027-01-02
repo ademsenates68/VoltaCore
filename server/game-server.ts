@@ -365,8 +365,13 @@ export class AuthoritativeGameServer {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
   }
 
-  private error(socket: WebSocket, code: string): void {
-    this.send(socket, { version: NETWORK_PROTOCOL_VERSION, type: 'error', code });
+  private error(socket: WebSocket, code: string, retryAfterMs?: number): void {
+    this.send(socket, {
+      version: NETWORK_PROTOCOL_VERSION,
+      type: 'error',
+      code,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    });
   }
 
   private async onMessage(socket: WebSocket, ip: string, data: RawData, isBinary: boolean): Promise<void> {
@@ -585,6 +590,8 @@ export class AuthoritativeGameServer {
 
   private joinRankedQueue(socket: WebSocket, identity: AuthenticatedSocket, message: Extract<ClientMessage, { type: 'ranked.join' }>): void {
     if ((identity.accountLevel ?? 1) < 5) { this.error(socket, 'ranked_level_required'); return; }
+    const cooldownRemaining = (identity.rankedCooldownUntil ?? 0) - this.options.now();
+    if (cooldownRemaining > 0) { this.error(socket, 'ranked_cooldown', cooldownRemaining); return; }
     if (this.rankedQueue.members.length >= 120) { this.error(socket, 'queue_full'); return; }
     const member = this.createMember(socket, identity, message.hero);
     member.queueMode = 'ranked';
@@ -620,6 +627,12 @@ export class AuthoritativeGameServer {
         this.error(socket, 'ranked_level_required');
         return;
       }
+      const cooldownRemaining = Math.max(0,
+        ...progression.map(entry => (entry.rankedCooldownUntil ?? 0) - this.options.now()));
+      if (cooldownRemaining > 0) {
+        this.error(socket, 'ranked_cooldown', cooldownRemaining);
+        return;
+      }
       if (!withinRankLimit(progression.map(entry => entry.rankTierIndex))) {
         this.error(socket, 'ranked_party_rank_gap');
         return;
@@ -642,6 +655,14 @@ export class AuthoritativeGameServer {
     if (mode === 'ranked' && partySockets.some(entry => (entry!.identity.accountLevel ?? 1) < 5)) {
       this.error(socket, 'ranked_level_required');
       return;
+    }
+    if (mode === 'ranked') {
+      const cooldownRemaining = Math.max(0, ...partySockets.map(entry =>
+        (entry!.identity.rankedCooldownUntil ?? 0) - this.options.now()));
+      if (cooldownRemaining > 0) {
+        this.error(socket, 'ranked_cooldown', cooldownRemaining);
+        return;
+      }
     }
     if (mode === 'ranked' && !withinRankLimit(partySockets.map(entry => entry!.identity.rankTierIndex ?? 0))) {
       this.error(socket, 'ranked_party_rank_gap');
@@ -1077,13 +1098,24 @@ export class AuthoritativeGameServer {
   private persistFinishedMatch(room: Room, now: number): void {
     if (!room.state || room.state.phase !== 'finished' || room.historyPersisted ||
       room.historyPersisting || (room.historyRetryAt !== undefined && now < room.historyRetryAt)) return;
-    const participants = room.members.filter(member => member.playerId)
-      .map(member => ({
+    const participants = room.members.flatMap(member => {
+      if (!member.playerId) return [];
+      const player = room.state!.players.find(actor => actor.id === member.playerId);
+      if (!player) return [];
+      return [{
         uid: member.uid,
-        team: room.state!.players.find(player => player.id === member.playerId)!.team,
-        hero: room.state!.players.find(player => player.id === member.playerId)!.hero,
+        team: player.team,
+        hero: player.hero,
         abandoned: member.abandoned,
-      }));
+        stats: {
+          kills: player.matchEliminations,
+          objectives: player.matchObjectiveActions,
+          echoReveals: player.matchEchoReveals,
+          damage: Math.floor(player.matchDamageDealt),
+          healing: Math.floor(player.matchHealing),
+        },
+      }];
+    });
     if (!participants.length) return;
     const mvp = room.mode === 'ranked'
       ? room.members.filter(member => member.playerId && !member.abandoned)

@@ -112,6 +112,7 @@ beforeEach(async () => {
         nickname: uid,
         accountLevel: ranked ? Number(ranked[1]) : 1,
         rankTierIndex: ranked ? Number(ranked[2]) : 0,
+        rankedCooldownUntil: uid.includes('cooldown') ? clock + 60_000 : undefined,
       };
     },
     loadParty: async partyId => partyRecords.get(partyId),
@@ -203,6 +204,14 @@ describe('authoritative online play', () => {
     expect((await peer.next('error') as Extract<ServerMessage, { type: 'error' }>).code)
       .toBe('ranked_level_required');
     expect(peer.has('match.start')).toBe(false);
+  });
+
+  it('rejects ranked queue entry during abandonment cooldown and reports remaining time', async () => {
+    const peer = await connectPeer('ranked-5-0-cooldown');
+    peer.send({ type: 'ranked.join', hero: 'KOR' });
+    const error = await peer.next('error') as Extract<ServerMessage, { type: 'error' }>;
+    expect(error).toMatchObject({ code: 'ranked_cooldown', retryAfterMs: 60_000 });
+    expect(peer.has('room.joined')).toBe(false);
   });
 
   it('keeps six humans waiting when their rank spread exceeds two tiers', async () => {

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   COSMETIC_CATALOG,
+  DAILY_QUESTS,
+  activeDailyQuestIds,
   accountLevel,
   applyRankedRp,
   currentSeason,
@@ -11,7 +13,9 @@ import {
   onlineMatchXpReward,
   rankPosition,
   rankedRpDelta,
+  rankedAbandonCooldownMs,
   resetSeasonRp,
+  previousSeason,
   updateEloMmr,
   withinRankLimit,
 } from '../src/shared/progression';
@@ -40,6 +44,7 @@ describe('ranked progression rules', () => {
     expect(resetSeasonRp(101)).toBe(50);
     expect(resetSeasonRp(0)).toBe(0);
     expect(currentSeason(new Date('2027-01-31T23:59:59-08:00'))).toBe('2027-02');
+    expect(previousSeason(new Date('2027-01-01T00:05:00Z'))).toBe('2026-12');
   });
 
   it('updates hidden MMR with Elo and levels only from accumulated server XP', () => {
@@ -57,11 +62,19 @@ describe('ranked progression rules', () => {
     expect(masteryBadge(100)).toBe('bronze');
     expect(masteryBadge(300)).toBe('silver');
     expect(masteryBadge(700)).toBe('gold');
+    expect(rankedAbandonCooldownMs(0)).toBe(0);
+    expect(rankedAbandonCooldownMs(1)).toBe(30_000);
+    expect(rankedAbandonCooldownMs(2)).toBe(60_000);
+    expect(rankedAbandonCooldownMs(20)).toBe(600_000);
   });
 
   it('uses the Istanbul daily reset and the specified cosmetic catalog range', () => {
     expect(dailyQuestDay(new Date('2027-01-31T20:59:59Z'))).toBe('2027-01-31');
     expect(dailyQuestDay(new Date('2027-01-31T21:00:00Z'))).toBe('2027-02-01');
+    const activeQuests = activeDailyQuestIds(new Date('2027-01-02T21:00:00Z'));
+    expect(DAILY_QUESTS).toHaveLength(7);
+    expect(activeQuests).toHaveLength(3);
+    expect(new Set(activeQuests).size).toBe(3);
     expect(COSMETIC_CATALOG).toHaveLength(30);
     expect(COSMETIC_CATALOG.filter(item => item.kind === 'skin')).toHaveLength(16);
     expect(COSMETIC_CATALOG.filter(item => item.kind === 'trail')).toHaveLength(4);

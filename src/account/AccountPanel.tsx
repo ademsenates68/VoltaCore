@@ -17,6 +17,7 @@ import {
   type ProgressionSummary,
 } from './account-service';
 import type { DailyQuestId } from '../shared/progression';
+import { dailyQuestDay } from '../shared/progression';
 import { auth } from './firebase-client';
 import { guestAuthEnabled, googleAuthEnabled } from './firebase-config';
 import { accountCopy } from './account-copy';
@@ -225,9 +226,16 @@ export function AccountPanel({
   }
 
   async function claimQuest(questId: DailyQuestId): Promise<void> {
-    const idempotencyKey = `quest:${new Date().toISOString().slice(0, 10)}:${questId}`;
+    const idempotencyKey = `quest:${dailyQuestDay()}:${questId}`;
     const result = await run(() => progressionAction({
       action: 'claimQuest', questId, idempotencyKey,
+    }), text.success);
+    if (result) await run(async () => { await refreshProgression(); return true; });
+  }
+
+  async function rerollQuest(questId: DailyQuestId): Promise<void> {
+    const result = await run(() => progressionAction({
+      action: 'rerollQuest', questId,
     }), text.success);
     if (result) await run(async () => { await refreshProgression(); return true; });
   }
@@ -310,6 +318,7 @@ export function AccountPanel({
               <span>{text.season}: <strong>{progression.seasonId}</strong></span>
             </div>
             <h3>{text.quests}</h3>
+            {progression.rerollUsed && <p className="account-note">{text.rerollUsed}</p>}
             {progression.quests.map(quest => (
               <div className="account-list-row" key={quest.id}>
                 <b>{quest.id}</b><span>{quest.progress}/{quest.target}</span>
@@ -317,6 +326,8 @@ export function AccountPanel({
                   onClick={() => void claimQuest(quest.id)}>
                   {quest.claimed ? text.owned : text.claimQuest}
                 </button>
+                <button className="secondary-button" disabled={busy || progression.rerollUsed || quest.claimed}
+                  onClick={() => void rerollQuest(quest.id)}>{text.rerollQuest}</button>
               </div>))}
             <h3>{text.shop}</h3>
             {progression.cosmetics.map(item => {
@@ -333,6 +344,13 @@ export function AccountPanel({
                 <b>{index + 1}. {entry.nickname}</b>
                 <span>{entry.rank} {entry.division ?? ''} · {entry.totalRp} RP</span>
               </div>))}
+            <h3>{text.seasonRewards}</h3>
+            {progression.seasonRewards.length
+              ? progression.seasonRewards.map(reward => (
+                <div className="account-list-row" key={reward.seasonId}>
+                  <b>{reward.cosmeticId}</b><span>{reward.rank} · {reward.seasonId}</span>
+                </div>))
+              : <p className="account-note">{text.noSeasonRewards}</p>}
             <h3>{text.mastery}</h3>
             {progression.mastery.map(item => (
               <div className="account-list-row" key={item.hero}>

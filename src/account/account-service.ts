@@ -53,6 +53,7 @@ export interface ProgressionSummary {
   tierIndex: number;
   rank: RankPosition;
   coins: number;
+  rerollUsed: boolean;
   quests: Array<{
     id: DailyQuestId;
     target: number;
@@ -63,6 +64,7 @@ export interface ProgressionSummary {
   cosmetics: readonly CosmeticItem[];
   inventory: string[];
   mastery: Array<{ hero: string; points: number; badge: MasteryBadge }>;
+  seasonRewards: Array<{ seasonId: string; cosmeticId: string; rank: string }>;
 }
 
 export interface LeaderboardSummary {
@@ -103,6 +105,7 @@ export type ProgressionAction =
   | { action: 'summary' }
   | { action: 'leaderboard' }
   | { action: 'claimQuest'; questId: DailyQuestId; idempotencyKey: string }
+  | { action: 'rerollQuest'; questId: DailyQuestId }
   | { action: 'purchase'; itemId: string; idempotencyKey: string };
 
 export async function accountAction<T>(request: AccountAction): Promise<T> {

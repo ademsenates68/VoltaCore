@@ -60,6 +60,7 @@ const copy = {
     ranked: 'RANKED KUYRUĞU', rankedWait: 'Bekleme süresi', rankedEstimate: 'Tahmin edilemiyor',
     rankedLevelRequired: 'Ranked için hesap seviyesi en az 5 olmalı.',
     rankedRankGap: 'Parti rank farkı en fazla iki kademe olabilir.',
+    rankedCooldown: 'Ranked terk cezası uygulanıyor; yaklaşık {seconds} saniye daha bekle.',
   },
   en: {
     offline: 'OFFLINE BOT MATCH', title: 'VOLTA CORE', subtitle: 'Tactics, vision, and timing decide the Market.',
@@ -93,6 +94,7 @@ const copy = {
     ranked: 'RANKED QUEUE', rankedWait: 'Time waiting', rankedEstimate: 'Estimate unavailable',
     rankedLevelRequired: 'Ranked requires account level 5 or higher.',
     rankedRankGap: 'Party rank spread cannot exceed two tiers.',
+    rankedCooldown: 'Ranked abandonment cooldown: wait about {seconds} more seconds.',
   },
 } as const;
 
@@ -128,6 +130,7 @@ export default function App() {
   const [networkStatus, setNetworkStatus] = useState<ConnectionStatus>('closed');
   const [lobby, setLobby] = useState<Extract<ServerMessage, { type: 'lobby.update' }> | null>(null);
   const [networkError, setNetworkError] = useState<string | null>(null);
+  const [networkErrorRetryMs, setNetworkErrorRetryMs] = useState<number | undefined>();
   const stateRef = useRef<MatchState | null>(null);
   const networkRef = useRef<OnlineGameClient | null>(null);
   const inputRef = useRef<LiveInput>(emptyInput());
@@ -229,6 +232,7 @@ export default function App() {
           setRevision(value => value + 1);
         } else if (message.type === 'error') {
           setNetworkError(message.code);
+          setNetworkErrorRetryMs(message.code === 'ranked_cooldown' ? message.retryAfterMs : undefined);
           if (message.code === 'session_expired') {
             networkRef.current?.dispose();
             networkRef.current = null;
@@ -295,6 +299,8 @@ export default function App() {
     : networkError === 'queue_full' ? text.queueFull
       : networkError === 'ranked_level_required' ? text.rankedLevelRequired
         : networkError === 'ranked_party_rank_gap' ? text.rankedRankGap
+          : networkError === 'ranked_cooldown'
+            ? text.rankedCooldown.replace('{seconds}', String(Math.ceil((networkErrorRetryMs ?? 0) / 1000)))
       : networkError === 'auth_unavailable' || networkError === 'not_authenticated'
         ? text.authenticationRequired : networkError ? text.errorGeneric : undefined;
 
@@ -514,6 +520,8 @@ export default function App() {
       ? text.errorSession
       : networkError === 'ranked_level_required' ? text.rankedLevelRequired
         : networkError === 'ranked_party_rank_gap' ? text.rankedRankGap
+          : networkError === 'ranked_cooldown'
+            ? text.rankedCooldown.replace('{seconds}', String(Math.ceil((networkErrorRetryMs ?? 0) / 1000)))
       : networkError === 'connection_failed' || networkError === 'connection_timeout'
       ? text.errorConnection
       : ['room_unavailable', 'room_full'].includes(networkError ?? '')

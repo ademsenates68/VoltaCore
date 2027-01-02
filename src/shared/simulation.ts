@@ -17,6 +17,7 @@ function makePlayer(id: string, team: Team, hero: Hero, human: boolean, x: numbe
     blind: 0, rooted: 0, stunned: 0, slowTime: 0, slowMultiplier: 1, speedTime: 0, speedMultiplier: 1,
     shieldHp: 0, shieldTime: 0, shieldAngle: 0, weaponCharge: 0, stationaryTime: 0, shotsFired: 0,
     matchDamageDealt: 0, matchEliminations: 0,
+    matchObjectiveActions: 0, matchEchoReveals: 0, matchHealing: 0,
     iceTrapsPlaced: 0, ultimateUsedThisRound: false, reviveProgress: 0, reviveInterrupted: false,
     ultimateCharge: BALANCE.ultimate.startingCharge, ultimateTime: 0, trapsPlaced: 0,
     smokeCharges: hero === 'SIS' ? 2 : 0, smokeRecharge: 0, revealed: 0,
@@ -496,6 +497,7 @@ function healPlayer(source: PlayerState, target: PlayerState, amount: number): n
   if (!target.alive || amount <= 0) return 0;
   const healed = Math.min(BALANCE.heroes[target.hero].hp - target.hp, amount);
   target.hp += healed;
+  if (healed > 0) source.matchHealing += healed;
   if (source.hero === 'UMAY' && source !== target && healed > 0) {
     source.hp = Math.min(BALANCE.heroes[source.hero].hp, source.hp + healed * 0.3);
   }
@@ -1038,7 +1040,9 @@ export function tickGameWithInputs(
         y: Math.max(1, Math.min(MARKET_MAP.length - 2, echo.y)),
       };
       if (isWalkable(point.x, point.y)) {
-        const marker: EchoMarker = { ownerTeam: player.team, ...point, warning: BALANCE.echo.warning, reveal: 0 };
+        const marker: EchoMarker = {
+          ownerTeam: player.team, ownerId: player.id, ...point, warning: BALANCE.echo.warning, reveal: 0,
+        };
         state.echoMarkers.push(marker);
         player.echoUsed = true;
       }
@@ -1048,7 +1052,14 @@ export function tickGameWithInputs(
     for (const player of state.players) {
       if (player.isBot && !player.alive && !player.echoUsed &&
         state.players.some(teammate => teammate.alive && teammate.team === player.team)) {
-        state.echoMarkers.push({ ownerTeam: player.team, x: player.x, y: player.y, warning: BALANCE.echo.warning, reveal: 0 });
+        state.echoMarkers.push({
+          ownerTeam: player.team,
+          ownerId: player.id,
+          x: player.x,
+          y: player.y,
+          warning: BALANCE.echo.warning,
+          reveal: 0,
+        });
         player.echoUsed = true;
       }
     }
@@ -1088,7 +1099,14 @@ export function tickGameWithInputs(
   for (const marker of state.echoMarkers) {
     if (marker.warning > 0) {
       marker.warning = Math.max(0, marker.warning - delta);
-      if (marker.warning === 0) marker.reveal = BALANCE.echo.reveal;
+      if (marker.warning === 0) {
+        marker.reveal = BALANCE.echo.reveal;
+        const owner = state.players.find(player => player.id === marker.ownerId);
+        if (owner) {
+          owner.matchEchoReveals += state.players.filter(player =>
+            player.alive && player.team !== marker.ownerTeam && distance(player, marker) <= BALANCE.echo.radius).length;
+        }
+      }
     } else marker.reveal = Math.max(0, marker.reveal - delta);
   }
   state.echoMarkers = state.echoMarkers.filter(marker => marker.warning > 0 || marker.reveal > 0);
@@ -1232,6 +1250,7 @@ export function tickGameWithInputs(
       else player.plantProgress = 0;
       if (player.plantProgress >= BALANCE.round.plant - delta * 1e-4) {
         state.core = { status: 'planted', x: player.x, y: player.y, fuse: BALANCE.round.coreFuse, defuseProgress: 0 };
+        player.matchObjectiveActions++;
         player.ultimateCharge = Math.min(BALANCE.ultimateCost[player.hero], player.ultimateCharge + BALANCE.ultimate.plantCharge);
         player.plantProgress = 0;
       }
@@ -1252,6 +1271,7 @@ export function tickGameWithInputs(
     if (state.core.defuseProgress >= BALANCE.round.defuse - delta * 1e-4) {
       const defender = state.players.find(player => player.team !== state.attackers && player.defuseProgress > 0);
       if (defender) {
+        defender.matchObjectiveActions++;
         defender.ultimateCharge = Math.min(
           BALANCE.ultimateCost[defender.hero], defender.ultimateCharge + BALANCE.ultimate.defuseCharge,
         );

@@ -1,0 +1,28 @@
+{
+  "id": "/",
+  "name": "Volta Core — Core Rush",
+  "short_name": "Volta Core",
+  "description": "Offline-first 3v3 tactical Core Rush game.",
+  "lang": "en",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#111827",
+  "theme_color": "#111827",
+  "categories": ["games"],
+  "icons": [
+    {
+      "src": "/icons/volta-core.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/volta-core-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

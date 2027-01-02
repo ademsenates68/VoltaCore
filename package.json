@@ -1,0 +1,41 @@
+{
+  "name": "volta-core",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "server": "tsx server/index.ts",
+    "build": "tsc -b && tsc --noEmit -p tsconfig.server.json && vite build && node scripts/prepare-pwa.mjs",
+    "preview": "vite preview --host 127.0.0.1",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.server.json",
+    "build:functions": "npm --prefix functions run build",
+    "pretest:firebase": "npm run build:functions",
+    "test:firebase": "firebase emulators:exec --project demo-volta-core --only auth,firestore,functions \"vitest run tests/firestore-rules.test.ts tests/firebase-account.test.ts\""
+  },
+  "dependencies": {
+    "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
+    "phaser": "^3.90.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@types/ws": "^8.18.2",
+    "@vitejs/plugin-react": "^5.0.0",
+    "firebase-tools": "^16.0.1",
+    "tsx": "^4.23.16",
+    "typescript": "~5.8.3",
+    "vite": "^7.0.0",
+    "vitest": "^5.1.2"
+  }
+}

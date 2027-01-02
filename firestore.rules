@@ -1,0 +1,46 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function owns(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    match /profiles/{uid} {
+      allow get: if owns(uid);
+      allow list, create, update, delete: if false;
+    }
+
+    match /users/{uid}/matchHistory/{matchId} {
+      allow get, list: if owns(uid);
+      allow create, update, delete: if false;
+    }
+
+    match /friendships/{uid}/members/{friendUid} {
+      allow get, list: if owns(uid);
+      allow create, update, delete: if false;
+    }
+
+    match /userControls/{uid}/{collection}/{targetUid} {
+      allow get, list: if owns(uid);
+      allow create, update, delete: if false;
+    }
+
+    match /parties/{partyId} {
+      allow get: if signedIn() && request.auth.uid in resource.data.memberUids;
+      allow list, create, update, delete: if false;
+    }
+
+    match /leaderboards/{seasonId}/entries/{uid} {
+      allow get, list: if signedIn();
+      allow create, update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

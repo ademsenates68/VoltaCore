@@ -57,6 +57,9 @@ const copy = {
     errorGeneric: 'İstek reddedildi.',
     account: 'HESAP', privacy: 'GİZLİLİK', terms: 'KOŞULLAR', authenticationRequired: 'Önce yapılandırılmış bir hesap ve takma ad gerekir.',
     partyNotReady: 'Partideki herkes maç sunucusuna bağlanmalı.', queueFull: 'Kuyruk şu anda dolu.',
+    ranked: 'RANKED KUYRUĞU', rankedWait: 'Bekleme süresi', rankedEstimate: 'Tahmin edilemiyor',
+    rankedLevelRequired: 'Ranked için hesap seviyesi en az 5 olmalı.',
+    rankedRankGap: 'Parti rank farkı en fazla iki kademe olabilir.',
   },
   en: {
     offline: 'OFFLINE BOT MATCH', title: 'VOLTA CORE', subtitle: 'Tactics, vision, and timing decide the Market.',
@@ -87,6 +90,9 @@ const copy = {
     errorGeneric: 'Request was rejected.',
     account: 'ACCOUNT', privacy: 'PRIVACY', terms: 'TERMS', authenticationRequired: 'A configured account and nickname are required first.',
     partyNotReady: 'Every party member must connect to the match server.', queueFull: 'The queue is currently full.',
+    ranked: 'RANKED QUEUE', rankedWait: 'Time waiting', rankedEstimate: 'Estimate unavailable',
+    rankedLevelRequired: 'Ranked requires account level 5 or higher.',
+    rankedRankGap: 'Party rank spread cannot exceed two tiers.',
   },
 } as const;
 
@@ -235,7 +241,7 @@ export default function App() {
     });
   }
 
-  function joinOnline(action: 'create' | 'join' | 'casual'): void {
+  function joinOnline(action: 'create' | 'join' | 'casual' | 'ranked'): void {
     if (!onlineAccess) {
       setNetworkError('authentication_required');
       return;
@@ -250,6 +256,7 @@ export default function App() {
     void client.connect().then(() => {
       if (action === 'create') client.createRoom(hero);
       else if (action === 'join') client.joinRoom(roomCodeInput, hero);
+      else if (action === 'ranked') client.joinRanked(hero);
       else client.joinCasual(hero);
     }).catch(() => {
       setNetworkError('connection_failed');
@@ -275,9 +282,19 @@ export default function App() {
     networkRef.current.queueParty(partyId);
   }
 
+  function queueRankedParty(partyId: string): void {
+    if (!onlineAccess || !networkRef.current?.connected) {
+      setNetworkError('authentication_required');
+      return;
+    }
+    networkRef.current.queueRankedParty(partyId);
+  }
+
   const partyErrorText = networkError === 'party_members_not_ready'
     ? text.partyNotReady
     : networkError === 'queue_full' ? text.queueFull
+      : networkError === 'ranked_level_required' ? text.rankedLevelRequired
+        : networkError === 'ranked_party_rank_gap' ? text.rankedRankGap
       : networkError === 'auth_unavailable' || networkError === 'not_authenticated'
         ? text.authenticationRequired : networkError ? text.errorGeneric : undefined;
 
@@ -417,6 +434,7 @@ export default function App() {
           onOpenLegal={kind => { setLegalReturnScreen('account'); setScreen(kind); }}
           onPrepareParty={preparePartyConnection}
           onQueueParty={queueParty}
+          onQueueRankedParty={queueRankedParty}
         />
       </Suspense>
     );
@@ -494,6 +512,8 @@ export default function App() {
   if (screen === 'online') {
     const errorText = networkError === 'session_expired'
       ? text.errorSession
+      : networkError === 'ranked_level_required' ? text.rankedLevelRequired
+        : networkError === 'ranked_party_rank_gap' ? text.rankedRankGap
       : networkError === 'connection_failed' || networkError === 'connection_timeout'
       ? text.errorConnection
       : ['room_unavailable', 'room_full'].includes(networkError ?? '')
@@ -520,6 +540,7 @@ export default function App() {
             <button className="secondary-button" disabled={roomCodeInput.length !== 6 || networkStatus === 'connecting'} onClick={() => joinOnline('join')}>{text.join}</button>
           </div>
           <button className="primary-button" disabled={networkStatus === 'connecting'} onClick={() => joinOnline('casual')}>{text.casual}<span className="button-arrow">↗</span></button>
+          <button className="secondary-button" disabled={networkStatus === 'connecting'} onClick={() => joinOnline('ranked')}>{text.ranked}<span className="button-arrow">↗</span></button>
           {networkStatus === 'connecting' && <p className="network-status" role="status">{text.connecting}</p>}
           {errorText && <p className="network-error" role="alert">{errorText}</p>}
         </section>
@@ -540,13 +561,14 @@ export default function App() {
           <button className="language-toggle" onClick={() => setLanguage(language === 'tr' ? 'en' : 'tr')}>{language.toUpperCase()} / {language === 'tr' ? 'EN' : 'TR'}</button>
         </header>
         <section className="hero-intro">
-          <div className="eyebrow">{lobby?.mode === 'casual' ? text.casual : text.customRoom}</div>
+          <div className="eyebrow">{lobby?.mode === 'ranked' ? text.ranked : lobby?.mode === 'casual' ? text.casual : text.customRoom}</div>
           <h1>{text.lobby}<span className="title-dot">.</span></h1>
           <p>{lobby?.mode === 'casual' ? text.waiting : `${text.room}: ${roomCode ?? '------'}`}</p>
         </section>
         <section className="online-panel">
           {roomCode && <div className="room-code-display"><small>{text.roomCode}</small><strong>{roomCode}</strong></div>}
           {lobby?.mode === 'casual' && <p className="network-status">{text.wait}: {Math.ceil(lobby.waitMs / 1000)}s</p>}
+          {lobby?.mode === 'ranked' && <p className="network-status">{text.rankedWait}: {Math.floor(lobby.waitMs / 1000)}s · {text.rankedEstimate}</p>}
           <h2>{text.players} · {lobby?.playerCount ?? 0}/6</h2>
           <div className="online-roster">{lobby?.roster.map(entry =>
             <div className="online-roster-entry" key={entry.id}><span>{entry.hero}</span><b>{entry.name}</b>

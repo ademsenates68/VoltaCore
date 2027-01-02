@@ -93,7 +93,12 @@ export class OnlineGameClient {
     this.send({ type: 'queue.join', hero });
   }
 
+  joinRanked(hero: Hero): void {
+    this.send({ type: 'ranked.join', hero });
+  }
+
   queueParty(partyId: string): void { this.send({ type: 'party.queue', partyId }); }
+  queueRankedParty(partyId: string): void { this.send({ type: 'ranked.party.queue', partyId }); }
   startRoom(): void { this.send({ type: 'room.start' }); }
   leave(): void {
     if (this.socket?.readyState === WebSocket.OPEN) this.send({ type: 'room.leave' });

@@ -34,6 +34,11 @@ service cloud.firestore {
       allow list, create, update, delete: if false;
     }
 
+    match /leaderboards/{seasonId}/entries/{uid} {
+      allow get, list: if signedIn();
+      allow create, update, delete: if false;
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

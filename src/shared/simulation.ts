@@ -16,6 +16,7 @@ function makePlayer(id: string, team: Team, hero: Hero, human: boolean, x: numbe
     echoUsed: false, shotReveal: 0, skillCooldown: 0, skillCooldown2: 0, damageFlash: 0,
     blind: 0, rooted: 0, stunned: 0, slowTime: 0, slowMultiplier: 1, speedTime: 0, speedMultiplier: 1,
     shieldHp: 0, shieldTime: 0, shieldAngle: 0, weaponCharge: 0, stationaryTime: 0, shotsFired: 0,
+    matchDamageDealt: 0, matchEliminations: 0,
     iceTrapsPlaced: 0, ultimateUsedThisRound: false, reviveProgress: 0, reviveInterrupted: false,
     ultimateCharge: BALANCE.ultimate.startingCharge, ultimateTime: 0, trapsPlaced: 0,
     smokeCharges: hero === 'SIS' ? 2 : 0, smokeRecharge: 0, revealed: 0,
@@ -351,7 +352,9 @@ export function applyDamage(state: MatchState, target: PlayerState, damage: numb
       remainingDamage -= absorbed;
     }
   }
+  const appliedDamage = Math.min(target.hp, remainingDamage);
   target.hp = Math.max(0, target.hp - remainingDamage);
+  if (source && appliedDamage > 0) source.matchDamageDealt += appliedDamage;
   target.lastDamage = remainingDamage;
   target.lastHitPrecision = precision;
   if (remainingDamage > 0) {
@@ -366,6 +369,7 @@ export function applyDamage(state: MatchState, target: PlayerState, damage: numb
   }
   if (target.hp > 0) return;
   target.alive = false;
+  if (source) source.matchEliminations++;
   target.plantProgress = 0;
   target.defuseProgress = 0;
   target.ultimateCharge = Math.min(BALANCE.ultimateCost[target.hero], target.ultimateCharge + BALANCE.ultimate.deathCharge);

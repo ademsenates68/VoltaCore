@@ -1,6 +1,6 @@
 # VOLTA CORE
 
-VoltaCore is a tactical 3v3 Core Rush game. Offline matches use the deterministic local simulation and real bots. Stages 3–4 add custom rooms, casual matches, and Firebase-backed account/social flows. Account and online entry remain disabled unless Firebase web configuration and at least one Auth provider are explicitly enabled. This checkout contains no Firebase project credentials. Ranked play and online rewards are not exposed.
+VoltaCore is a tactical 3v3 Core Rush game. Offline matches use the deterministic local simulation and real bots. Stages 3–5 add custom/casual/ranked online flows, Firebase accounts, social features, and server-authoritative progression. Account and online entry remain disabled unless Firebase web configuration and at least one Auth provider are explicitly enabled. This checkout contains no Firebase project credentials, so no online identity or sample leaderboard is fabricated.
 
 ## Requirements
 
@@ -38,14 +38,20 @@ npm run test:firebase
 
 This command builds the Functions package, starts isolated emulators under the `demo-volta-core` project, and runs account-flow plus Firestore-rules tests. Firebase CLI 16 requires Node.js 22 or newer and JDK 25 or newer for emulator validation; no production project or credentials are used. The Functions package targets Node.js 20, but the emulator uses the local Node runtime, so verify the deployed runtime separately.
 
+Stage 5 behavior is server-owned: ranked needs account level 5 and six human players, never bot fill; a party's highest and lowest rank tiers may differ by at most two. The ranked lobby shows elapsed wait and explicitly says an ETA is unavailable. No Firebase credentials means these features remain hidden/closed. Eligible online matches with at least two human participants award 50 Coins for a win or 30 for a loss; solo bot matches and offline matches award nothing. Three daily missions reset at midnight in Europe/Istanbul and each pays 100 Coins once. The cosmetic-only catalog contains 16 hero skins, 4 trails, 6 emotes, and 4 frames priced from 500 to 1500 Coins; there are no real-money purchases or gameplay/stat effects.
+
+An eligible online win awards 100 server-side XP and a loss awards 60; every 300 XP grants one account level from a starting level of 1, so level 5 requires 1200 XP. Offline and one-human matches award no XP, Coins, or mastery. Ranked RP is 25 for a win, -18 for a loss, plus 5 for the server-selected MVP (including losses); an explicit in-match leave applies -30 RP instead of a normal result delta. RP floors at zero; falling below a division boundary demotes to 75 RP in the prior division. The monthly UTC season reset floors current RP to half; MMR starts at 1000 and uses Elo K=32, but is never returned to the client. Hero mastery grants 10 points per eligible match and 5 more for a win, with badges at 100, 300, and 700 points. The leaderboard exposes only in-game nickname and current-season rank. These rules and their server-owned ledgers are implemented in typed progression rules; do not treat the values as production-tuned until play-tested.
+
 The minimal data model is:
 
 - `profiles/{uid}` and `friendCodes/{code}` store the nickname, reserved unique nickname key, friend code, and policy/age attestations.
 - `friendships/{uid}/members/{friendUid}`, `friendRequests/{fromUid_toUid}`, `parties/{partyId}`, `partyMemberships/{uid}`, and hashed, expiring `partyInvites/{tokenHash}` store social and party state.
 - `userControls/{uid}/blocked/{targetUid}` and `.../muted/{targetUid}` store safety controls; `reports/{reportId}` stores reason-coded reports.
-- `users/{uid}/matchHistory/{matchId}` stores server-authored match results. Economy, inventory, and aggregate result collections are not client-writable.
+- `users/{uid}/matchHistory/{matchId}` and `users/{uid}/mastery/{hero}` store server-authored match history and cosmetic hero mastery.
+- `rankedProfiles/{uid}`, `wallets/{uid}`, `quests/{uid}/days/{date}`, `inventory/{uid}`, `matchResults/{matchId}`, and `economyLedger/{hash}` store competitive state, Coins, daily progress, cosmetics, and idempotency records.
+- `leaderboards/{seasonId}/entries/{uid}` contains the small public seasonal ranking projection (nickname and RP/rank only).
 
-All client Firestore writes are denied. The authenticated user may read only their profile, history, friendship list, safety controls, and parties they belong to. Trusted Functions/Admin code performs writes. Search, friend requests, party invites, and reports have per-user rate limits of 20, 10, 5, and 5 per minute respectively. Blocking removes an existing friendship and prevents new requests/invites; mute currently prevents accepting that user's party invitations only (there is no voice or free-text chat). Reports are stored for a future moderation process; no staff console or public deletion endpoint is included. In-app account deletion removes the account's related application data and Firebase Auth user; production backup/legal retention must be configured separately.
+All client Firestore writes are denied. The authenticated user may read only their profile, history, friendship list, safety controls, and parties they belong to; signed-in users can read the limited leaderboard projection. Trusted Functions/Admin code performs writes. Result processing, quest claims, and purchases use transactional server ledgers so retries do not duplicate value. Search, friend requests, party invites, and reports have per-user rate limits of 20, 10, 5, and 5 per minute respectively. Blocking removes an existing friendship and prevents new requests/invites; mute currently prevents accepting that user's party invitations only (there is no voice or free-text chat). Reports are stored for a future moderation process; no staff console or public deletion endpoint is included. In-app account deletion removes the account's related application data and Firebase Auth user; production backup/legal retention must be configured separately.
 
 No Firebase project has been provisioned or deployed. Production rollout requires a project owner to enable the selected Auth providers, deploy Firestore rules/indexes and Functions, provide server-only Admin identity through workload identity or Application Default Credentials, and deploy the WebSocket service behind TLS. Configure region, backup/retention, abuse monitoring, OAuth domains, and deletion behavior for the actual service before enabling the public provider flags.
 
@@ -68,4 +74,4 @@ npm run preview
 
 ## Stage scope
 
-Stages 1–4 are implemented in code: offline bots, all eight heroes, local-network online play, and gated Firebase account/social features. Stage 4 has not been production-configured; ranked, progression/rewards, other maps, tutorial, PWA, and release deployment are not exposed. See `PROGRESS.md` for verified gate evidence and remaining manual checks.
+Stages 1–5 are implemented in code: offline bots, all eight heroes, local-network online play, gated Firebase account/social features, and server-authoritative ranked progression. Stage 5 is not production-configured; other maps, tutorial, PWA, and release deployment are not exposed. See `PROGRESS.md` for verified gate evidence and remaining manual checks.

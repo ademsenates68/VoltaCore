@@ -16,6 +16,7 @@ import { WebSocket } from 'ws';
 import { createGameServer } from '../server/game-server';
 import type { ServerMessage } from '../src/shared/network';
 import { persistMatchHistory, verifyOnlineIdentity } from '../server/firebase-admin';
+import { currentSeason, dailyQuestDay } from '../src/shared/progression';
 
 const emulatorAvailable = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
 const projectId = 'demo-volta-core';
@@ -45,6 +46,17 @@ async function createIdentity(name: string): Promise<TestIdentity> {
 async function call<T>(identity: TestIdentity, data: Record<string, unknown>): Promise<T> {
   const result = await httpsCallable<Record<string, unknown>, T>(identity.functions, 'accountAction')(data);
   return result.data;
+}
+
+async function callProgression<T>(identity: TestIdentity, data: Record<string, unknown>): Promise<T> {
+  const result = await httpsCallable<Record<string, unknown>, T>(identity.functions, 'progressionAction')(data);
+  return result.data;
+}
+
+async function prepareAccount(identity: TestIdentity, nickname: string): Promise<void> {
+  await call(identity, { action: 'initialize' });
+  await call(identity, { action: 'acceptPolicies', policyVersion: '1', ageConfirmed: true });
+  await call(identity, { action: 'claimNickname', nickname });
 }
 
 describe.skipIf(!emulatorAvailable)('Firebase account backend', () => {
@@ -177,5 +189,125 @@ describe.skipIf(!emulatorAvailable)('Firebase account backend', () => {
     const aliceAfterDeletion = await call<{ friends: Array<{ uid: string }>; party: { memberUids: string[] } | null }>(alice, { action: 'summary' });
     expect(aliceAfterDeletion.friends).toHaveLength(0);
     expect(aliceAfterDeletion.party?.memberUids).toEqual([alice.uid]);
+  }, 30_000);
+
+  it('awards match Coins and daily quests once, then atomically purchases cosmetics', async () => {
+    const aliceProgress = await createIdentity('stage5-alice');
+    const bobProgress = await createIdentity('stage5-bob');
+    try {
+      await prepareAccount(aliceProgress, 'StageFiveAlice');
+      await prepareAccount(bobProgress, 'StageFiveBob');
+      const participants = [
+        { uid: aliceProgress.uid, team: 'sun' as const, hero: 'KOR' },
+        { uid: bobProgress.uid, team: 'moon' as const, hero: 'SIS' },
+      ];
+      await Promise.all([
+        persistMatchHistory('stage5-match-one', { sun: 5, moon: 2 }, participants, 'casual'),
+        persistMatchHistory('stage5-match-one', { sun: 5, moon: 2 }, participants, 'casual'),
+      ]);
+      await persistMatchHistory('stage5-match-two', { sun: 2, moon: 5 }, participants, 'custom');
+      await persistMatchHistory('stage5-match-three', { sun: 1, moon: 5 }, participants, 'casual');
+      await persistMatchHistory('stage5-one-human', { sun: 5, moon: 0 }, [
+        { uid: aliceProgress.uid, team: 'sun', hero: 'KOR' },
+      ], 'custom');
+
+      const summary = await callProgression<{
+        coins: number;
+        accountLevel: number;
+        quests: Array<{ id: string; progress: number; claimed: boolean }>;
+        mastery: Array<{ hero: string; points: number; badge: string }>;
+      }>(aliceProgress, { action: 'summary' });
+      expect(summary.coins).toBe(110);
+      expect(summary.accountLevel).toBe(1);
+      expect(summary.quests.map(quest => quest.progress)).toEqual([1, 1, 3]);
+      expect(summary.mastery).toContainEqual({ hero: 'KOR', points: 35, badge: 'none' });
+      const profile = await getFirestore(adminApp).collection('profiles').doc(aliceProgress.uid).get();
+      expect(profile.get('experience')).toBe(220);
+
+      const day = dailyQuestDay();
+      const questClaims = await Promise.all(['complete-one', 'win-one', 'complete-three'].map(questId =>
+        callProgression(aliceProgress, {
+          action: 'claimQuest',
+          questId,
+          idempotencyKey: `quest:${day}:${questId}`,
+        })));
+      expect(questClaims).toHaveLength(3);
+      await expect(callProgression(aliceProgress, {
+        action: 'claimQuest',
+        questId: 'complete-one',
+        idempotencyKey: `quest:${day}:complete-one`,
+      })).resolves.toMatchObject({ alreadyClaimed: true, coins: 410 });
+
+      const wallet = getFirestore(adminApp).collection('wallets').doc(aliceProgress.uid);
+      await wallet.set({ coins: 1500 });
+      const purchases = await Promise.all([
+        callProgression(aliceProgress, {
+          action: 'purchase', itemId: 'skin-kor-color-one', idempotencyKey: 'purchase:skin-kor-color-one',
+        }),
+        callProgression(aliceProgress, {
+          action: 'purchase', itemId: 'skin-kor-color-one', idempotencyKey: 'purchase:skin-kor-color-one',
+        }),
+      ]);
+      expect(purchases).toContainEqual(expect.objectContaining({ coins: 700, itemId: 'skin-kor-color-one' }));
+      const afterPurchase = await callProgression<{
+        coins: number;
+        inventory: string[];
+        cosmetics: Array<{ price: number }>;
+      }>(aliceProgress, { action: 'summary' });
+      expect(afterPurchase.coins).toBe(700);
+      expect(afterPurchase.inventory).toEqual(['skin-kor-color-one']);
+      expect(afterPurchase.cosmetics).toHaveLength(30);
+      expect(Math.min(...afterPurchase.cosmetics.map(item => item.price))).toBe(500);
+      expect(Math.max(...afterPurchase.cosmetics.map(item => item.price))).toBe(1500);
+    } finally {
+      await Promise.all([
+        call(aliceProgress, { action: 'deleteAccount', confirmation: 'DELETE' }),
+        call(bobProgress, { action: 'deleteAccount', confirmation: 'DELETE' }),
+      ]);
+      await Promise.all([deleteApp(aliceProgress.app), deleteApp(bobProgress.app)]);
+    }
+  }, 30_000);
+
+  it('stores ranked RP, hidden Elo MMR, season leaderboard and MVP bonus idempotently', async () => {
+    const players = await Promise.all(Array.from({ length: 6 }, (_, index) =>
+      createIdentity(`stage5-ranked-${index}`)));
+    try {
+      await Promise.all(players.map((player, index) => prepareAccount(player, `RankedPilot${index}`)));
+      const seasonId = currentSeason();
+      const rankCollection = getFirestore(adminApp).collection('rankedProfiles');
+      await Promise.all(players.map(player => rankCollection.doc(player.uid).set({
+        totalRp: player.uid === players[3]!.uid ? 100 : 0,
+        mmr: 1000,
+        seasonId,
+      })));
+      const participants = players.map((player, index) => ({
+        uid: player.uid,
+        team: index < 3 ? 'sun' as const : 'moon' as const,
+        hero: ['KOR', 'SIS', 'UMAY', 'ATMACA', 'VEGA', 'BORA'][index],
+      }));
+      await Promise.all([
+        persistMatchHistory('stage5-ranked-match', { sun: 5, moon: 2 }, participants, 'ranked', players[3]!.uid),
+        persistMatchHistory('stage5-ranked-match', { sun: 5, moon: 2 }, participants, 'ranked', players[3]!.uid),
+      ]);
+      const winnerRank = await rankCollection.doc(players[0]!.uid).get();
+      const mvpLossRank = await rankCollection.doc(players[3]!.uid).get();
+      expect(winnerRank.data()).toMatchObject({ totalRp: 25, mmr: 1016, seasonId });
+      expect(mvpLossRank.data()).toMatchObject({ totalRp: 75, mmr: 984, seasonId });
+
+      const summary = await callProgression<Record<string, unknown>>(players[3]!, { action: 'summary' });
+      expect(summary).not.toHaveProperty('mmr');
+      expect(summary).toMatchObject({ totalRp: 75, coins: 30 });
+      const leaderboard = await callProgression<{
+        seasonId: string;
+        entries: Array<{ nickname: string; totalRp: number }>;
+      }>(players[0]!, { action: 'leaderboard' });
+      expect(leaderboard.seasonId).toBe(seasonId);
+      expect(leaderboard.entries).toContainEqual(expect.objectContaining({ nickname: 'RankedPilot3', totalRp: 75 }));
+    } finally {
+      await Promise.all(players.map(async player => {
+        await call(player, { action: 'deleteAccount', confirmation: 'DELETE' });
+        await deleteApp(player.app);
+      }));
+    }
   }, 30_000);
 });

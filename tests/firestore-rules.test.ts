@@ -36,6 +36,9 @@ describe.skipIf(!emulatorAvailable)('Firestore security rules', () => {
         setDoc(doc(db, 'reports/report-one'), { reporterUid: 'alice', targetUid: 'bob' }),
         setDoc(doc(db, 'matchResults/match-one'), { winner: 'sun', coins: 50 }),
         setDoc(doc(db, 'inventory/alice'), { items: ['item-one'] }),
+        setDoc(doc(db, 'leaderboards/2027-01/entries/alice'), {
+          uid: 'alice', nickname: 'Alice', totalRp: 100, rank: 'Çaylak',
+        }),
       ]);
     });
   });
@@ -52,6 +55,7 @@ describe.skipIf(!emulatorAvailable)('Firestore security rules', () => {
     await assertSucceeds(getDocs(collection(alice, 'friendships/alice/members')));
     await assertFails(getDocs(collection(alice, 'friendships/bob/members')));
     await assertSucceeds(getDoc(doc(bob, 'parties/party-one')));
+    await assertSucceeds(getDoc(doc(bob, 'leaderboards/2027-01/entries/alice')));
     await assertFails(getDoc(doc(alice, 'reports/report-one')));
   });
 
@@ -68,6 +72,9 @@ describe.skipIf(!emulatorAvailable)('Firestore security rules', () => {
     await assertFails(setDoc(doc(alice, 'wallets/alice'), { coins: 999999 }));
     await assertFails(setDoc(doc(alice, 'rewards/alice'), { coins: 999999 }));
     await assertFails(setDoc(doc(alice, 'inventory/alice'), { items: ['paid-item'] }));
+    await assertFails(setDoc(doc(alice, 'leaderboards/2027-01/entries/attacker'), {
+      uid: 'attacker', nickname: 'Fake', totalRp: 999999,
+    }));
     await assertFails(setDoc(doc(alice, 'userControls/alice/blocked/bob'), { blocked: false }));
   });
 });

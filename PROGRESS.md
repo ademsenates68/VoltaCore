@@ -2,7 +2,7 @@
 
 ## Current scope
 
-Stages 1–4 from `GAME_SPEC.md` are implemented; Stage 4's emulator gate is locally verified. No Stage 5 work has started. Firebase production configuration, Google OAuth, legal review, and the Stage 1 phone play-test remain manual items.
+Stages 1–5 from `GAME_SPEC.md` are implemented; Stage 5's emulator gate is locally verified. Stage 6 has not started. Firebase production configuration, Google OAuth, legal review, and the Stage 1 phone play-test remain manual items.
 
 ## Stage 1 — Offline 3v3 bot match
 
@@ -134,3 +134,35 @@ Status: implemented; the required local emulator gate passed. No live Firebase p
 - Age is a self-attestation; nickname moderation is limited to format/reserved-name checks. Mute prevents party invitations only; there is no voice or free-text chat. Reports have no staff moderation console.
 - The in-app deletion path is tested, but no public web deletion endpoint, production backup-retention policy, OAuth-domain configuration, or legal review exists yet.
 - Physical phone play-testing remains unperformed as recorded under Stage 1.
+
+## Stage 5 — Ranked and progression
+
+Status: implemented; the Stage 5 local emulator gate passed. Firebase production configuration remains disabled and no real player identities or production data were added.
+
+### Evidence recorded
+
+- Added one typed source for rank divisions, RP transitions/demotion, monthly season reset, hidden Elo MMR, level XP, Coins, daily reset, mastery thresholds, and cosmetic catalog. The rules follow `GAME_SPEC.md`: eligible online wins/losses award 100/60 XP, each level requires 300 XP, and level 5 requires 1200 XP.
+- Ranked identity requires server-read level 5. Ranked parties are checked against trusted profile levels and tier indices; tier spread is capped at two. Ranked matches start only with six human queue members and never use the casual queue's bot fill. Waiting reports elapsed time and says the estimate is unavailable.
+- Ranked outcomes and current-season leaderboard entries are written server-side. The client summary omits MMR. RP uses +25 win, -18 loss, +5 MVP and -30 abandonment; division demotion lands at 75 RP and RP cannot go below zero. Monthly reset halves RP with floor.
+- Eligible online matches with at least two human participants award 50 Coins for a win or 30 for a loss. Offline and one-human bot matches earn no XP, Coins, quest progress, or mastery. Three daily quests pay 100 Coins each and reset at midnight in Europe/Istanbul.
+- The shop contains 16 hero skins, four trails, six emotes, and four frames, priced 500–1500 Coins. Purchases are transactional; no real-money purchase path exists. Hero mastery grants 10 points per eligible match and 5 for a win, with badges at 100/300/700.
+- Match results, quest claims, and purchases use transactionally checked idempotency ledgers. Emulator tests replayed a simultaneous match result, quest claim, and cosmetic purchase; they verified single rewards, expected wallet balances, XP, mastery, RP/MMR, and leaderboard projection.
+- Shared progression storage now resolves Firebase Admin from the runtime that owns the supplied Firestore instance. The emulator test had exposed that loading the same helper from two separate Admin SDK installations made server-timestamp transforms incompatible; the shared source fixed that boundary.
+
+### Stage 5 gate checklist
+
+- [x] Ranked level-5 lock, two-tier party limit, wait state, six-human-only queue, and no ranked bot fill are enforced.
+- [x] Server RP, hidden Elo MMR, rank limits/demotion, monthly reset, and season leaderboard are implemented and covered by tests.
+- [x] Casual/custom online rewards require at least two humans; offline and one-human bot matches produce no progression rewards.
+- [x] Three daily missions, 100-Coin claims, the 500–1500 Coin cosmetic shop, cosmetic purchase, and hero mastery are server-owned.
+- [x] Concurrent/replayed match results, quest claims, and purchases do not award value twice; the Firestore emulator validates the transactional behavior.
+- [x] `npm run test:firebase` — passed against isolated Auth, Firestore, and Functions emulators (2 files, 6 tests).
+- [x] `npm test -- --run` — passed (6 files, 48 passed; 6 emulator-only tests skipped outside emulator mode).
+- [x] `npm run typecheck`, `npm run build`, and `npm run build:functions` — passed. Vite retains the existing dynamically loaded Phaser chunk-size advisory.
+
+### Known limitations and manual checks
+
+- No live Firebase project, Google OAuth, production deployment, or real online match has been exercised; provider flags remain off without explicit configuration.
+- The three active daily quests are the current simple match-completion/win set. The full quest pool and once-per-day reroll described in the extended gameplay reference are not implemented.
+- Seasonal cosmetic reward distribution and repeated-ranked-abandonment cooldown are not implemented.
+- Production runtime verification and physical phone testing remain outstanding as recorded above.

@@ -1,5 +1,6 @@
 import { httpsCallable } from 'firebase/functions';
 import { functions } from './firebase-client';
+import type { CosmeticItem, DailyQuestId, MasteryBadge, RankPosition } from '../shared/progression';
 
 export interface AccountProfile {
   friendCode: string;
@@ -45,6 +46,36 @@ export interface AccountSummary {
   mutedUids: string[];
 }
 
+export interface ProgressionSummary {
+  accountLevel: number;
+  totalRp: number;
+  seasonId: string;
+  tierIndex: number;
+  rank: RankPosition;
+  coins: number;
+  quests: Array<{
+    id: DailyQuestId;
+    target: number;
+    progress: number;
+    claimed: boolean;
+    reward: number;
+  }>;
+  cosmetics: readonly CosmeticItem[];
+  inventory: string[];
+  mastery: Array<{ hero: string; points: number; badge: MasteryBadge }>;
+}
+
+export interface LeaderboardSummary {
+  seasonId: string;
+  entries: Array<{
+    nickname: string;
+    totalRp: number;
+    rank: string;
+    division: string | null;
+    points: number;
+  }>;
+}
+
 export interface PlayerSearchResult {
   uid: string;
   nickname: string;
@@ -68,8 +99,20 @@ export type AccountAction =
   | { action: 'reportPlayer'; targetUid: string; reason: 'cheating' | 'harassment' | 'griefing' | 'other'; matchId?: string }
   | { action: 'deleteAccount'; confirmation: 'DELETE' };
 
+export type ProgressionAction =
+  | { action: 'summary' }
+  | { action: 'leaderboard' }
+  | { action: 'claimQuest'; questId: DailyQuestId; idempotencyKey: string }
+  | { action: 'purchase'; itemId: string; idempotencyKey: string };
+
 export async function accountAction<T>(request: AccountAction): Promise<T> {
   const callable = httpsCallable<AccountAction, T>(functions, 'accountAction');
+  const response = await callable(request);
+  return response.data;
+}
+
+export async function progressionAction<T>(request: ProgressionAction): Promise<T> {
+  const callable = httpsCallable<ProgressionAction, T>(functions, 'progressionAction');
   const response = await callable(request);
   return response.data;
 }

@@ -21,6 +21,8 @@ export type ClientMessage =
   | { version: 1; type: 'room.join'; roomCode: string; hero: Hero }
   | { version: 1; type: 'queue.join'; hero: Hero }
   | { version: 1; type: 'party.queue'; partyId: string }
+  | { version: 1; type: 'ranked.join'; hero: Hero }
+  | { version: 1; type: 'ranked.party.queue'; partyId: string }
   | { version: 1; type: 'queue.leave' }
   | { version: 1; type: 'room.start' }
   | { version: 1; type: 'room.leave' }
@@ -33,7 +35,7 @@ export type ClientRequest = ClientMessage extends infer Message
   ? Message extends { version: 1 } ? Omit<Message, 'version'> : never
   : never;
 
-export type LobbyMode = 'custom' | 'casual';
+export type LobbyMode = 'custom' | 'casual' | 'ranked';
 
 export interface LobbyPlayer {
   id: string;

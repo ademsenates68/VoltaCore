@@ -46,6 +46,8 @@ export interface PlayerState {
   weaponCharge: number;
   stationaryTime: number;
   shotsFired: number;
+  matchDamageDealt: number;
+  matchEliminations: number;
   iceTrapsPlaced: number;
   ultimateUsedThisRound: boolean;
   reviveTargetId?: string;

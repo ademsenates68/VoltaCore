@@ -8,11 +8,15 @@ import {
 } from 'firebase/auth';
 import {
   accountAction,
+  progressionAction,
   type AccountProfile,
   type AccountSummary,
   type FriendSummary,
+  type LeaderboardSummary,
   type PlayerSearchResult,
+  type ProgressionSummary,
 } from './account-service';
+import type { DailyQuestId } from '../shared/progression';
 import { auth } from './firebase-client';
 import { guestAuthEnabled, googleAuthEnabled } from './firebase-config';
 import { accountCopy } from './account-copy';
@@ -28,6 +32,7 @@ interface AccountPanelProps {
   onOpenLegal: (kind: 'privacy' | 'terms') => void;
   onPrepareParty: () => Promise<void>;
   onQueueParty: (partyId: string) => void;
+  onQueueRankedParty: (partyId: string) => void;
 }
 
 function messageFor(error: unknown, fallback: string): string {
@@ -45,9 +50,12 @@ function inviteToken(value: string): string {
 
 export function AccountPanel({
   language, user, isPartyReady, onlineError, onProfile, onBack, onToggleLanguage, onOpenLegal, onPrepareParty, onQueueParty,
+  onQueueRankedParty,
 }: AccountPanelProps) {
   const text = accountCopy[language];
   const [summary, setSummary] = useState<AccountSummary | null>(null);
+  const [progression, setProgression] = useState<ProgressionSummary | null>(null);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardSummary | null>(null);
   const [ageConfirmed, setAgeConfirmed] = useState(false);
   const [policiesConfirmed, setPoliciesConfirmed] = useState(false);
   const [nickname, setNickname] = useState('');
@@ -68,9 +76,20 @@ export function AccountPanel({
     return next;
   }
 
+  async function refreshProgression(): Promise<void> {
+    const [nextProgression, nextLeaderboard] = await Promise.all([
+      progressionAction<ProgressionSummary>({ action: 'summary' }),
+      progressionAction<LeaderboardSummary>({ action: 'leaderboard' }),
+    ]);
+    setProgression(nextProgression);
+    setLeaderboard(nextLeaderboard);
+  }
+
   useEffect(() => {
     let cancelled = false;
     setSummary(null);
+    setProgression(null);
+    setLeaderboard(null);
     onProfile(null);
     if (user) {
       setBusy(true);
@@ -82,6 +101,9 @@ export function AccountPanel({
           onProfile(next.profile);
           const pendingInvite = new URLSearchParams(window.location.search).get('partyInvite');
           if (pendingInvite) setPartyInviteInput(pendingInvite);
+          void refreshProgression().catch(reason => {
+            if (!cancelled) setError(messageFor(reason, text.error));
+          });
         })
         .catch(reason => {
           if (!cancelled) setError(messageFor(reason, text.error));
@@ -202,6 +224,21 @@ export function AccountPanel({
     if (result?.deleted) await run(() => signOut(auth), text.success);
   }
 
+  async function claimQuest(questId: DailyQuestId): Promise<void> {
+    const idempotencyKey = `quest:${new Date().toISOString().slice(0, 10)}:${questId}`;
+    const result = await run(() => progressionAction({
+      action: 'claimQuest', questId, idempotencyKey,
+    }), text.success);
+    if (result) await run(async () => { await refreshProgression(); return true; });
+  }
+
+  async function purchase(itemId: string): Promise<void> {
+    const result = await run(() => progressionAction({
+      action: 'purchase', itemId, idempotencyKey: `purchase:${itemId}`,
+    }), text.success);
+    if (result) await run(async () => { await refreshProgression(); return true; });
+  }
+
   const consented = summary?.profile.acceptedPolicyVersion === '1';
   const readyForOnline = Boolean(user && summary?.profile.nickname && consented);
   const party = summary?.party;
@@ -264,6 +301,45 @@ export function AccountPanel({
                 <small>{match.completedAt ? new Date(match.completedAt).toLocaleDateString(language) : ''}</small>
               </div>) : <p className="account-note">{text.noHistory}</p>}
           </section>
+          {progression && <section className="account-section">
+            <h2>{text.progression}</h2>
+            <div className="account-profile">
+              <span>{text.level}: <strong>{progression.accountLevel}</strong></span>
+              <span>{text.rank}: <strong>{progression.rank.tier} {progression.rank.division ?? ''} {progression.rank.points} RP</strong></span>
+              <span>{text.coins}: <strong>{progression.coins}</strong></span>
+              <span>{text.season}: <strong>{progression.seasonId}</strong></span>
+            </div>
+            <h3>{text.quests}</h3>
+            {progression.quests.map(quest => (
+              <div className="account-list-row" key={quest.id}>
+                <b>{quest.id}</b><span>{quest.progress}/{quest.target}</span>
+                <button className="secondary-button" disabled={busy || quest.claimed || quest.progress < quest.target}
+                  onClick={() => void claimQuest(quest.id)}>
+                  {quest.claimed ? text.owned : text.claimQuest}
+                </button>
+              </div>))}
+            <h3>{text.shop}</h3>
+            {progression.cosmetics.map(item => {
+              const owned = progression.inventory.includes(item.id);
+              return <div className="account-list-row" key={item.id}>
+                <b>{item.kind} · {item.id}</b><span>{item.price} {text.coins}</span>
+                <button className="secondary-button" disabled={busy || owned || progression.coins < item.price}
+                  onClick={() => void purchase(item.id)}>{owned ? text.owned : text.buy}</button>
+              </div>;
+            })}
+            <h3>{text.leaderboard} · {text.season} {leaderboard?.seasonId}</h3>
+            {leaderboard?.entries.map((entry, index) => (
+              <div className="account-list-row" key={`${entry.nickname}-${index}`}>
+                <b>{index + 1}. {entry.nickname}</b>
+                <span>{entry.rank} {entry.division ?? ''} · {entry.totalRp} RP</span>
+              </div>))}
+            <h3>{text.mastery}</h3>
+            {progression.mastery.map(item => (
+              <div className="account-list-row" key={item.hero}>
+                <b>{item.hero}</b>
+                <span>{item.points} {text.masteryPoints} · {text.masteryBadge}: {item.badge}</span>
+              </div>))}
+          </section>}
           <section className="account-section">
             <h2>{text.friends}</h2>
             <div className="account-search">
@@ -322,6 +398,9 @@ export function AccountPanel({
               </div>)}</div>
               {party.leaderUid === user.uid && <button className="secondary-button" disabled={busy || party.memberUids.length >= 3} onClick={() => void createInvite()}>{text.invite}</button>}
               {party.leaderUid === user.uid && <button className="primary-button" disabled={busy || !isPartyReady} onClick={() => onQueueParty(party.id)}>{text.queue}<span className="button-arrow">↗</span></button>}
+              {party.leaderUid === user.uid && <button className="secondary-button"
+                disabled={busy || !isPartyReady || !progression || progression.accountLevel < 5}
+                onClick={() => onQueueRankedParty(party.id)}>{text.rankedQueue}</button>}
               <p className="account-note">{isPartyReady ? text.readyDone : text.waitingParty}</p>
               <button className="secondary-button" disabled={busy} onClick={() => void onPrepareParty().then(() => setStatus(text.readyDone)).catch(reason => setError(messageFor(reason, text.error)))}>
                 {isPartyReady ? text.readyDone : text.ready}

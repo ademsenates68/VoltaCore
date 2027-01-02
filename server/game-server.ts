@@ -17,6 +17,7 @@ import {
   type ServerMessage,
 } from '../src/shared/network';
 import type { MatchState, PlayerInput, PlayerState, Team } from '../src/shared/model';
+import { withinRankLimit } from '../src/shared/progression';
 import {
   loadPartyForQueue,
   persistMatchHistory,
@@ -53,6 +54,8 @@ interface Member {
   id: string;
   token: string;
   uid: string;
+  accountLevel: number;
+  rankTierIndex: number;
   name: string;
   hero: Hero;
   partyId?: string;
@@ -68,7 +71,9 @@ interface Member {
   disconnectedAt?: number;
   afk: boolean;
   expired: boolean;
+  abandoned: boolean;
   confirmed: boolean;
+  queueMode?: 'casual' | 'ranked';
   rateSamples: number[];
 }
 
@@ -98,6 +103,7 @@ interface AuthenticatedSocket extends VerifiedOnlineIdentity {
 }
 
 interface QueueState {
+  mode: 'casual' | 'ranked';
   members: Member[];
   startedAt?: number;
 }
@@ -162,7 +168,11 @@ function parseClientMessage(value: unknown): ClientMessage | undefined {
     case 'queue.join':
       return hasOnlyKeys(value, ['version', 'type', 'hero']) && validHero(value.hero)
         ? value as ClientMessage : undefined;
+    case 'ranked.join':
+      return hasOnlyKeys(value, ['version', 'type', 'hero']) && validHero(value.hero)
+        ? value as ClientMessage : undefined;
     case 'party.queue':
+    case 'ranked.party.queue':
       return hasOnlyKeys(value, ['version', 'type', 'partyId']) &&
         validText(value.partyId, 128) && /^[A-Za-z0-9_-]+$/.test(value.partyId)
         ? value as ClientMessage : undefined;
@@ -227,7 +237,8 @@ export class AuthoritativeGameServer {
   private readonly sockets = new Set<WebSocket>();
   private readonly socketRateSamples = new Map<WebSocket, number[]>();
   private readonly joinAttempts = new Map<string, number[]>();
-  private readonly queue: QueueState = { members: [] };
+  private readonly queue: QueueState = { mode: 'casual', members: [] };
+  private readonly rankedQueue: QueueState = { mode: 'ranked', members: [] };
   private httpServer?: HttpServer;
   private wsServer?: WebSocketServer;
   private loop?: ReturnType<typeof setInterval>;
@@ -418,7 +429,8 @@ export class AuthoritativeGameServer {
       this.error(socket, 'not_authenticated');
       return;
     }
-    if (['room.create', 'room.join', 'queue.join', 'party.queue'].includes(message.type) && !this.allowJoinAttempt(ip)) {
+    if (['room.create', 'room.join', 'queue.join', 'party.queue', 'ranked.join', 'ranked.party.queue'].includes(message.type) &&
+      !this.allowJoinAttempt(ip)) {
       this.error(socket, 'rate_limited');
       return;
     }
@@ -438,7 +450,13 @@ export class AuthoritativeGameServer {
       this.joinQueue(socket, identity, message);
     } else if (message.type === 'party.queue') {
       if (member) { this.error(socket, 'already_joined'); return; }
-      await this.joinPartyQueue(socket, identity, message.partyId);
+      await this.joinPartyQueue(socket, identity, message.partyId, 'casual');
+    } else if (message.type === 'ranked.join') {
+      if (member) { this.error(socket, 'already_joined'); return; }
+      this.joinRankedQueue(socket, identity, message);
+    } else if (message.type === 'ranked.party.queue') {
+      if (member) { this.error(socket, 'already_joined'); return; }
+      await this.joinPartyQueue(socket, identity, message.partyId, 'ranked');
     } else if (message.type === 'queue.leave') {
       if (member && !member.room) this.removeMember(member);
       else this.error(socket, 'not_in_queue');
@@ -495,6 +513,8 @@ export class AuthoritativeGameServer {
       id: randomBytes(12).toString('hex'),
       token: randomBytes(32).toString('base64url'),
       uid: identity.uid,
+      accountLevel: identity.accountLevel ?? 1,
+      rankTierIndex: identity.rankTierIndex ?? 0,
       name: plainName(identity.nickname),
       hero,
       partyId,
@@ -507,6 +527,7 @@ export class AuthoritativeGameServer {
       connectedAt: now,
       afk: false,
       expired: false,
+      abandoned: false,
       confirmed: false,
       rateSamples: [],
     };
@@ -554,14 +575,32 @@ export class AuthoritativeGameServer {
 
   private joinQueue(socket: WebSocket, identity: AuthenticatedSocket, message: Extract<ClientMessage, { type: 'queue.join' }>): void {
     const member = this.createMember(socket, identity, message.hero);
+    member.queueMode = 'casual';
     this.queue.members.push(member);
     if (this.queue.startedAt === undefined) this.queue.startedAt = this.options.now();
     this.joined(member);
     this.broadcastQueue();
-    if (this.queue.members.length >= 6) this.startQueueRoom();
+    if (this.queue.members.length >= 6) this.startQueueRoom(this.queue, this.queue.members.slice(0, 6));
   }
 
-  private async joinPartyQueue(socket: WebSocket, identity: AuthenticatedSocket, partyId: string): Promise<void> {
+  private joinRankedQueue(socket: WebSocket, identity: AuthenticatedSocket, message: Extract<ClientMessage, { type: 'ranked.join' }>): void {
+    if ((identity.accountLevel ?? 1) < 5) { this.error(socket, 'ranked_level_required'); return; }
+    if (this.rankedQueue.members.length >= 120) { this.error(socket, 'queue_full'); return; }
+    const member = this.createMember(socket, identity, message.hero);
+    member.queueMode = 'ranked';
+    this.rankedQueue.members.push(member);
+    if (this.rankedQueue.startedAt === undefined) this.rankedQueue.startedAt = this.options.now();
+    this.joined(member, 'ranked');
+    this.broadcastQueue(this.rankedQueue);
+    this.tryStartRankedQueue();
+  }
+
+  private async joinPartyQueue(
+    socket: WebSocket,
+    identity: AuthenticatedSocket,
+    partyId: string,
+    mode: 'casual' | 'ranked',
+  ): Promise<void> {
     let party: PartyForQueue | undefined;
     try {
       party = await this.options.loadParty(partyId);
@@ -573,7 +612,20 @@ export class AuthoritativeGameServer {
       this.error(socket, 'party_unavailable');
       return;
     }
-    if (this.queue.members.length + party.memberUids.length > 6) {
+    const targetQueue = mode === 'ranked' ? this.rankedQueue : this.queue;
+    if (mode === 'ranked') {
+      const progression = party.progression;
+      if (!progression || progression.length !== party.memberUids.length ||
+        progression.some(entry => entry.accountLevel < 5)) {
+        this.error(socket, 'ranked_level_required');
+        return;
+      }
+      if (!withinRankLimit(progression.map(entry => entry.rankTierIndex))) {
+        this.error(socket, 'ranked_party_rank_gap');
+        return;
+      }
+    }
+    if (targetQueue.members.length + party.memberUids.length > (mode === 'ranked' ? 120 : 6)) {
       this.error(socket, 'queue_full');
       return;
     }
@@ -583,20 +635,30 @@ export class AuthoritativeGameServer {
       return memberSocket && memberIdentity ? { socket: memberSocket, identity: memberIdentity } : undefined;
     });
     if (partySockets.some(entry => !entry) || partySockets.some(entry => this.memberForSocket(entry!.socket) ||
-      this.queue.members.some(member => member.uid === entry!.identity.uid))) {
+      targetQueue.members.some(member => member.uid === entry!.identity.uid))) {
       this.error(socket, 'party_members_not_ready');
+      return;
+    }
+    if (mode === 'ranked' && partySockets.some(entry => (entry!.identity.accountLevel ?? 1) < 5)) {
+      this.error(socket, 'ranked_level_required');
+      return;
+    }
+    if (mode === 'ranked' && !withinRankLimit(partySockets.map(entry => entry!.identity.rankTierIndex ?? 0))) {
+      this.error(socket, 'ranked_party_rank_gap');
       return;
     }
     const members = partySockets.map(entry =>
       this.createMember(entry!.socket, entry!.identity, entry!.identity.hero, party!.id));
-    this.queue.members.push(...members);
-    if (this.queue.startedAt === undefined) this.queue.startedAt = this.options.now();
+    members.forEach(member => { member.queueMode = mode; });
+    targetQueue.members.push(...members);
+    if (targetQueue.startedAt === undefined) targetQueue.startedAt = this.options.now();
     for (const member of members) this.joined(member);
-    this.broadcastQueue();
-    if (this.queue.members.length >= 6) this.startQueueRoom();
+    this.broadcastQueue(targetQueue);
+    if (mode === 'ranked') this.tryStartRankedQueue();
+    else if (this.queue.members.length >= 6) this.startQueueRoom(this.queue, this.queue.members.slice(0, 6));
   }
 
-  private joined(member: Member): void {
+  private joined(member: Member, mode: 'casual' | 'ranked' = member.queueMode ?? 'casual'): void {
     const room = member.room;
     this.send(member.socket, {
       version: NETWORK_PROTOCOL_VERSION,
@@ -604,18 +666,51 @@ export class AuthoritativeGameServer {
       playerId: member.playerId ?? '',
       sessionToken: member.token,
       roomCode: room?.code,
-      mode: room?.mode ?? 'casual',
+      mode: room?.mode ?? mode,
       owner: room?.ownerId === member.id,
     });
   }
 
-  private startQueueRoom(): void {
-    const selected = this.queue.members.splice(0, 6);
-    if (this.queue.members.length === 0) this.queue.startedAt = undefined;
-    else this.queue.startedAt = this.queue.members[0]!.connectedAt;
+  private rankedSelection(): Member[] | undefined {
+    const groups = new Map<string, Member[]>();
+    for (const member of this.rankedQueue.members) {
+      const key = member.partyId ? `party:${member.partyId}` : `member:${member.id}`;
+      const group = groups.get(key) ?? [];
+      group.push(member);
+      groups.set(key, group);
+    }
+    const ordered = [...groups.values()].sort((left, right) =>
+      Math.min(...left.map(member => member.rankTierIndex)) - Math.min(...right.map(member => member.rankTierIndex)) ||
+      left[0]!.connectedAt - right[0]!.connectedAt);
+    for (let start = 0; start < ordered.length; start++) {
+      const selected: Member[] = [];
+      for (let index = start; index < ordered.length; index++) {
+        const group = ordered[index]!;
+        if (selected.length + group.length > 6) break;
+        selected.push(...group);
+        if (selected.length === 6) {
+          if (withinRankLimit(selected.map(member => member.rankTierIndex))) return selected;
+          break;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private tryStartRankedQueue(): void {
+    const selected = this.rankedSelection();
+    if (selected) this.startQueueRoom(this.rankedQueue, selected);
+  }
+
+  private startQueueRoom(queue: QueueState, selected: Member[]): void {
+    if (queue.mode === 'ranked' && selected.length !== 6) return;
+    if (selected.length < 1 || selected.length > 6) return;
+    queue.members = queue.members.filter(member => !selected.includes(member));
+    if (queue.members.length === 0) queue.startedAt = undefined;
+    else queue.startedAt = queue.members[0]!.connectedAt;
     const room: Room = {
       id: randomBytes(12).toString('hex'),
-      mode: 'casual',
+      mode: queue.mode,
       ownerId: selected[0]!.id,
       members: selected,
       createdAt: this.options.now(),
@@ -625,7 +720,7 @@ export class AuthoritativeGameServer {
     };
     this.rooms.set(room.id, room);
     for (const member of selected) member.room = room;
-    this.broadcastQueue();
+    this.broadcastQueue(queue);
     this.startRoom(room);
   }
 
@@ -639,6 +734,7 @@ export class AuthoritativeGameServer {
     if (room.state) return;
     const first = room.members.find(member => !member.expired);
     if (!first) return;
+    if (room.mode === 'ranked' && room.members.length !== 6) return;
     const state = createMatch(first.hero, room.seed, 'normal');
     for (const player of state.players) {
       player.isBot = true;
@@ -800,18 +896,27 @@ export class AuthoritativeGameServer {
     this.tokens.delete(member.token);
     if (!member.room) {
       this.queue.members = this.queue.members.filter(entry => entry !== member);
+      this.rankedQueue.members = this.rankedQueue.members.filter(entry => entry !== member);
       if (!this.queue.members.length) this.queue.startedAt = undefined;
-      this.broadcastQueue();
+      if (!this.rankedQueue.members.length) this.rankedQueue.startedAt = undefined;
+      this.broadcastQueue(this.queue);
+      this.broadcastQueue(this.rankedQueue);
       return;
     }
     const room = member.room;
     if (room.state && member.playerId) {
+      member.abandoned = true;
+      member.expired = true;
+      member.socket = undefined;
+      member.disconnectedAt = undefined;
       const player = room.state.players.find(actor => actor.id === member.playerId);
       if (player) {
         player.human = false;
         player.isBot = true;
         player.name = `${player.hero} BOT`;
       }
+      this.broadcastLobby(room);
+      return;
     }
     room.members = room.members.filter(entry => entry !== member);
     if (!room.members.length) this.rooms.delete(room.id);
@@ -833,18 +938,18 @@ export class AuthoritativeGameServer {
     }
   }
 
-  private broadcastQueue(): void {
+  private broadcastQueue(queue: QueueState = this.queue): void {
     const now = this.options.now();
-    const waitMs = this.queue.startedAt === undefined
-      ? 0 : Math.max(0, this.options.lobbyWaitMs - (now - this.queue.startedAt));
-    const roster = this.queue.members.map(member => ({
+    const elapsed = queue.startedAt === undefined ? 0 : Math.max(0, now - queue.startedAt);
+    const waitMs = queue.mode === 'casual' ? Math.max(0, this.options.lobbyWaitMs - elapsed) : elapsed;
+    const roster = queue.members.map(member => ({
       id: member.id, name: member.name, hero: member.hero, isBot: false, connected: member.socket !== undefined,
     }));
     const message: ServerMessage = {
-      version: NETWORK_PROTOCOL_VERSION, type: 'lobby.update', mode: 'casual',
-      owner: false, playerCount: this.queue.members.length, roster, waitMs,
+      version: NETWORK_PROTOCOL_VERSION, type: 'lobby.update', mode: queue.mode,
+      owner: false, playerCount: queue.members.length, roster, waitMs,
     };
-    for (const member of this.queue.members) this.send(member.socket, message);
+    for (const member of queue.members) this.send(member.socket, message);
   }
 
   private broadcastLobby(room: Room): void {
@@ -883,7 +988,8 @@ export class AuthoritativeGameServer {
   private updateLobbies(): void {
     this.lobbyPulse++;
     if (this.lobbyPulse % 10 !== 0) return;
-    this.broadcastQueue();
+    this.broadcastQueue(this.queue);
+    this.broadcastQueue(this.rankedQueue);
     for (const room of this.rooms.values()) {
       if (!room.state && room.mode === 'custom') this.broadcastLobby(room);
     }
@@ -906,7 +1012,8 @@ export class AuthoritativeGameServer {
     this.tickCount++;
     const now = this.options.now();
     if (this.queue.startedAt !== undefined && now - this.queue.startedAt >= this.options.lobbyWaitMs &&
-      this.queue.members.length > 0) this.startQueueRoom();
+      this.queue.members.length > 0) this.startQueueRoom(this.queue, this.queue.members.slice(0, 6));
+    this.tryStartRankedQueue();
     for (const room of this.rooms.values()) {
       if (!room.state) continue;
       for (const member of room.members) {
@@ -970,14 +1077,27 @@ export class AuthoritativeGameServer {
   private persistFinishedMatch(room: Room, now: number): void {
     if (!room.state || room.state.phase !== 'finished' || room.historyPersisted ||
       room.historyPersisting || (room.historyRetryAt !== undefined && now < room.historyRetryAt)) return;
-    const participants = room.members.filter(member => !member.expired && member.playerId)
+    const participants = room.members.filter(member => member.playerId)
       .map(member => ({
         uid: member.uid,
         team: room.state!.players.find(player => player.id === member.playerId)!.team,
+        hero: room.state!.players.find(player => player.id === member.playerId)!.hero,
+        abandoned: member.abandoned,
       }));
     if (!participants.length) return;
+    const mvp = room.mode === 'ranked'
+      ? room.members.filter(member => member.playerId && !member.abandoned)
+        .map(member => ({
+          member,
+          player: room.state!.players.find(player => player.id === member.playerId)!,
+        }))
+        .sort((left, right) =>
+          right.player.matchDamageDealt - left.player.matchDamageDealt ||
+          right.player.matchEliminations - left.player.matchEliminations ||
+          left.member.uid.localeCompare(right.member.uid))[0]?.member.uid
+      : undefined;
     room.historyPersisting = true;
-    void this.options.persistHistory(room.id, room.state.score, participants)
+    void this.options.persistHistory(room.id, room.state.score, participants, room.mode, mvp)
       .then(() => { room.historyPersisted = true; })
       .catch(() => {
         room.historyRetryAt = now + 5000;

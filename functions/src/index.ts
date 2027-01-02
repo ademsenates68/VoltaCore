@@ -9,6 +9,13 @@ import {
 } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
 import { HttpsError, onCall, type CallableRequest } from 'firebase-functions/v2/https';
+import {
+  claimDailyQuest,
+  progressionSummary,
+  purchaseCosmetic,
+  seasonLeaderboard,
+} from '../../src/shared/progression-store';
+import { DAILY_QUESTS, validIdempotencyKey } from '../../src/shared/progression';
 
 initializeApp();
 const db = getFirestore();
@@ -513,6 +520,14 @@ async function deleteAccount(uid: string): Promise<void> {
   await deleteQuery(db.collection('partyInvites').where('createdBy', '==', uid));
   await db.recursiveDelete(db.collection('userControls').doc(uid));
   await db.recursiveDelete(db.collection('users').doc(uid));
+  await db.recursiveDelete(db.collection('quests').doc(uid));
+  await Promise.all([
+    db.collection('wallets').doc(uid).delete(),
+    db.collection('rankedProfiles').doc(uid).delete(),
+    db.collection('inventory').doc(uid).delete(),
+    deleteQuery(db.collectionGroup('entries').where('uid', '==', uid)),
+    deleteQuery(db.collection('economyLedger').where('uid', '==', uid)),
+  ]);
   await deleteQuery(db.collection('reports').where('reporterUid', '==', uid));
   await deleteQuery(db.collection('reports').where('targetUid', '==', uid));
   if (typeof nickname === 'string') {
@@ -614,4 +629,55 @@ export const accountAction = onCall(async request => {
     return { deleted: true };
   }
   throw new HttpsError('invalid-argument', 'Unknown account operation.');
+});
+
+export const progressionAction = onCall(async request => {
+  const uid = callerUid(request);
+  const data = record(request.data);
+  const action = stringField(data, 'action', 32);
+  await requirePolicyAcceptance(uid);
+  if (action === 'summary') return await progressionSummary(db, uid);
+  if (action === 'leaderboard') return await seasonLeaderboard(db);
+  if (action === 'claimQuest') {
+    const questId = data.questId;
+    if (typeof questId !== 'string' || !DAILY_QUESTS.some(quest => quest.id === questId)) {
+      throw new HttpsError('invalid-argument', 'Invalid daily quest.');
+    }
+    const idempotencyKey = data.idempotencyKey;
+    if (!validIdempotencyKey(idempotencyKey)) throw new HttpsError('invalid-argument', 'Invalid idempotency key.');
+    try {
+      return await claimDailyQuest(db, uid, questId as typeof DAILY_QUESTS[number]['id'], idempotencyKey);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'idempotency_key_conflict') {
+        throw new HttpsError('already-exists', 'This idempotency key was used for another operation.');
+      }
+      if (error instanceof Error && error.message === 'quest_not_claimable') {
+        throw new HttpsError('failed-precondition', 'This quest is not ready to claim.');
+      }
+      throw error;
+    }
+  }
+  if (action === 'purchase') {
+    const itemId = stringField(data, 'itemId', 64);
+    const idempotencyKey = data.idempotencyKey;
+    if (!validIdempotencyKey(idempotencyKey)) throw new HttpsError('invalid-argument', 'Invalid idempotency key.');
+    try {
+      return await purchaseCosmetic(db, uid, itemId, idempotencyKey);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'invalid_cosmetic') {
+        throw new HttpsError('not-found', 'Cosmetic is not available.');
+      }
+      if (error instanceof Error && error.message === 'insufficient_coins') {
+        throw new HttpsError('failed-precondition', 'Not enough Coins.');
+      }
+      if (error instanceof Error && error.message === 'cosmetic_already_owned') {
+        throw new HttpsError('already-exists', 'Cosmetic is already owned.');
+      }
+      if (error instanceof Error && error.message === 'idempotency_key_conflict') {
+        throw new HttpsError('already-exists', 'This idempotency key was used for another operation.');
+      }
+      throw error;
+    }
+  }
+  throw new HttpsError('invalid-argument', 'Unknown progression operation.');
 });

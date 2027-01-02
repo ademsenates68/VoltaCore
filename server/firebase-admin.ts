@@ -1,16 +1,20 @@
 import { applicationDefault, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { FieldValue, getFirestore } from 'firebase-admin/firestore';
+import { getFirestore } from 'firebase-admin/firestore';
+import { getRankedProgress, recordOnlineMatch, type MatchMode } from '../src/shared/progression-store';
 
 export interface VerifiedOnlineIdentity {
   uid: string;
   nickname: string;
+  accountLevel?: number;
+  rankTierIndex?: number;
 }
 
 export interface PartyForQueue {
   id: string;
   leaderUid: string;
   memberUids: string[];
+  progression?: Array<{ uid: string; accountLevel: number; rankTierIndex: number }>;
 }
 
 function configuredAdminApp() {
@@ -33,7 +37,13 @@ export async function verifyOnlineIdentity(idToken: string): Promise<VerifiedOnl
   const nickname = profile.get('nickname');
   if (!profile.exists || profile.get('acceptedPolicyVersion') !== '1' ||
     typeof nickname !== 'string' || !nickname.trim()) return undefined;
-  return { uid: decoded.uid, nickname };
+  const progression = await getRankedProgress(getFirestore(app), decoded.uid);
+  return {
+    uid: decoded.uid,
+    nickname,
+    accountLevel: progression.accountLevel,
+    rankTierIndex: progression.tierIndex,
+  };
 }
 
 export async function loadPartyForQueue(partyId: string): Promise<PartyForQueue | undefined> {
@@ -45,29 +55,21 @@ export async function loadPartyForQueue(partyId: string): Promise<PartyForQueue 
   if (!value || typeof value.leaderUid !== 'string' ||
     !Array.isArray(value.memberUids) || value.memberUids.length < 1 || value.memberUids.length > 3 ||
     !value.memberUids.every(uid => typeof uid === 'string')) return undefined;
-  return { id: snapshot.id, leaderUid: value.leaderUid, memberUids: value.memberUids };
+  const progression = await Promise.all(value.memberUids.map(async uid => {
+    const memberProgress = await getRankedProgress(getFirestore(app), uid);
+    return { uid, accountLevel: memberProgress.accountLevel, rankTierIndex: memberProgress.tierIndex };
+  }));
+  return { id: snapshot.id, leaderUid: value.leaderUid, memberUids: value.memberUids, progression };
 }
 
 export async function persistMatchHistory(
   matchId: string,
   score: { sun: number; moon: number },
-  participants: Array<{ uid: string; team: 'sun' | 'moon' }>,
+  participants: Array<{ uid: string; team: 'sun' | 'moon'; hero?: string; abandoned?: boolean }>,
+  mode: MatchMode = 'custom',
+  mvpUid?: string,
 ): Promise<void> {
   const app = configuredAdminApp();
   if (!app) throw new Error('firebase_admin_unavailable');
-  const db = getFirestore(app);
-  const completedAt = FieldValue.serverTimestamp();
-  const batch = db.batch();
-  const participantUids = participants.map(participant => participant.uid);
-  for (const participant of participants) {
-    const reference = db.collection('users').doc(participant.uid).collection('matchHistory').doc(matchId);
-    batch.set(reference, {
-      matchId,
-      result: score[participant.team] > score[participant.team === 'sun' ? 'moon' : 'sun'] ? 'win' : 'loss',
-      score,
-      participantUids,
-      completedAt,
-    }, { merge: true });
-  }
-  await batch.commit();
+  await recordOnlineMatch(getFirestore(app), { matchId, score, participants, mode, mvpUid });
 }

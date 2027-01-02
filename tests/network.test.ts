@@ -70,6 +70,10 @@ class TestPeer {
       this.socket.close();
     });
   }
+
+  has(type: ServerMessage['type']): boolean {
+    return this.messages.some(message => message.type === type);
+  }
 }
 
 let server: AuthoritativeGameServer;
@@ -77,10 +81,15 @@ let url: string;
 let clock: number;
 let peers: TestPeer[];
 let peerSequence: number;
-let partyRecords: Map<string, { id: string; leaderUid: string; memberUids: string[] }>;
+let partyRecords: Map<string, {
+  id: string;
+  leaderUid: string;
+  memberUids: string[];
+  progression?: Array<{ uid: string; accountLevel: number; rankTierIndex: number }>;
+}>;
 
-async function connectPeer(): Promise<TestPeer> {
-  const peer = new TestPeer(url, `test-user-${++peerSequence}`);
+async function connectPeer(uid = `test-user-${++peerSequence}`): Promise<TestPeer> {
+  const peer = new TestPeer(url, uid);
   peers.push(peer);
   await peer.ready();
   return peer;
@@ -94,8 +103,17 @@ beforeEach(async () => {
   server = createGameServer({
     host: '127.0.0.1', port: 0, autoTick: false, now: () => clock,
     lobbyWaitMs: 100, reconnectGraceMs: 1000, afkTakeoverMs: 1000,
-    authenticateOnlineUser: async idToken => idToken.startsWith('test:')
-      ? { uid: idToken.slice(5), nickname: idToken.slice(5) } : undefined,
+    authenticateOnlineUser: async idToken => {
+      if (!idToken.startsWith('test:')) return undefined;
+      const uid = idToken.slice(5);
+      const ranked = /^ranked-(\d+)-(\d+)(?:-|$)/.exec(uid);
+      return {
+        uid,
+        nickname: uid,
+        accountLevel: ranked ? Number(ranked[1]) : 1,
+        rankTierIndex: ranked ? Number(ranked[2]) : 0,
+      };
+    },
     loadParty: async partyId => partyRecords.get(partyId),
     persistHistory: async () => {},
   });
@@ -177,6 +195,60 @@ describe('authoritative online play', () => {
     if (lobby.type !== 'lobby.update') throw new Error('expected lobby state');
     expect(lobby.roster.filter(player => player.isBot)).toHaveLength(5);
     expect(lobby.roster.filter(player => player.isBot).every(player => player.name.endsWith('BOT'))).toBe(true);
+  });
+
+  it('rejects ranked queue entry below account level 5', async () => {
+    const peer = await connectPeer();
+    peer.send({ type: 'ranked.join', hero: 'KOR' });
+    expect((await peer.next('error') as Extract<ServerMessage, { type: 'error' }>).code)
+      .toBe('ranked_level_required');
+    expect(peer.has('match.start')).toBe(false);
+  });
+
+  it('keeps six humans waiting when their rank spread exceeds two tiers', async () => {
+    const peers = await Promise.all([
+      connectPeer('ranked-5-0-a'), connectPeer('ranked-5-0-b'), connectPeer('ranked-5-0-c'),
+      connectPeer('ranked-5-3-a'), connectPeer('ranked-5-3-b'), connectPeer('ranked-5-3-c'),
+    ]);
+    peers.forEach(peer => peer.send({ type: 'ranked.join', hero: 'KOR' }));
+    await Promise.all(peers.map(peer => peer.next('room.joined')));
+    clock += 9000;
+    for (let index = 0; index < 10; index++) server.advanceForTest();
+    const statuses = await Promise.all(peers.map(peer => peer.next('lobby.update', message =>
+      message.type === 'lobby.update' && message.mode === 'ranked' && message.playerCount === 6 && message.waitMs >= 9000)));
+    expect(statuses.every(status => status.type === 'lobby.update' && status.waitMs >= 9000)).toBe(true);
+    expect(peers.some(peer => peer.has('match.start'))).toBe(false);
+  });
+
+  it('starts ranked only with six real players within the rank limit', async () => {
+    const peers = await Promise.all([
+      connectPeer('ranked-5-1-a'), connectPeer('ranked-5-1-b'), connectPeer('ranked-5-1-c'),
+      connectPeer('ranked-5-3-a'), connectPeer('ranked-5-3-b'), connectPeer('ranked-5-3-c'),
+    ]);
+    peers.forEach(peer => peer.send({ type: 'ranked.join', hero: 'KOR' }));
+    await Promise.all(peers.map(peer => peer.next('room.joined')));
+    await Promise.all(peers.map(peer => peer.next('match.start')));
+    const lobbies = await Promise.all(peers.map(peer => peer.next('lobby.update', message =>
+      message.type === 'lobby.update' && message.mode === 'ranked' && message.playerCount === 6)));
+    expect(lobbies.every(lobby => lobby.type === 'lobby.update' &&
+      lobby.roster.length === 6 && lobby.roster.every(player => !player.isBot))).toBe(true);
+  });
+
+  it('rejects a ranked party whose members exceed the rank difference limit', async () => {
+    const leader = await connectPeer('ranked-5-0');
+    const friend = await connectPeer('ranked-5-3');
+    partyRecords.set('ranked-party', {
+      id: 'ranked-party',
+      leaderUid: leader.uid,
+      memberUids: [leader.uid, friend.uid],
+      progression: [
+        { uid: leader.uid, accountLevel: 5, rankTierIndex: 0 },
+        { uid: friend.uid, accountLevel: 5, rankTierIndex: 3 },
+      ],
+    });
+    leader.send({ type: 'ranked.party.queue', partyId: 'ranked-party' });
+    expect((await leader.next('error') as Extract<ServerMessage, { type: 'error' }>).code)
+      .toBe('ranked_party_rank_gap');
   });
 
   it('reclaims a disconnected slot within the grace period and takes over on idle AFK', async () => {

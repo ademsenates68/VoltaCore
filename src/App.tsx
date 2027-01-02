@@ -1,19 +1,22 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { BALANCE, type Hero } from './shared/balance';
-import { closestSite, MARKET_MAP, type Point } from './shared/map';
+import { closestSite, mapFor, type MapId, type Point } from './shared/map';
 import type { BotDifficulty, MatchState, PlayerInput } from './shared/model';
-import { confirmHeroSelection, createMatch, getCompositionWarnings, selectHero, tickGame, tileVisible, visibleEnemies } from './shared/simulation';
+import { confirmHeroSelection, createMatch, createPracticeMatch, getCompositionWarnings, selectHero, tickGame, tileVisible, visibleEnemies } from './shared/simulation';
 import { OnlineGameClient, type ConnectionStatus } from './client/online-game-client';
 import type { ServerMessage } from './shared/network';
 import { canUseOnlineMode } from './account/access';
 import { firebaseConfigured, onlineAuthAvailable } from './account/firebase-config';
 import type { AccountProfile } from './account/account-service';
 import { LegalPanel } from './account/LegalPanel';
+import { getStage6Copy, type AppLanguage } from './i18n/stage6';
+import { tutorialStepIndex, TUTORIAL_STEP_COUNT } from './shared/tutorial';
 
 const AccountPanel = lazy(() => import('./account/AccountPanel').then(module => ({ default: module.AccountPanel })));
 
-type Language = 'tr' | 'en';
+type Language = AppLanguage;
+type TeamColorMode = 'standard' | 'deuteranopia' | 'tritanopia';
 type Screen = 'home' | 'account' | 'privacy' | 'terms' | 'online' | 'lobby' | 'match';
 type LiveInput = PlayerInput & {
   touchMoveX: number;
@@ -111,7 +114,7 @@ const heroCopy: Record<Hero, { title: string; role: Record<Language, string>; ki
 
 const emptyInput = (): LiveInput => ({ moveX: 0, moveY: 0, touchMoveX: 0, touchMoveY: 0, aimX: 15.5, aimY: 10.5 });
 const tileSize = 32;
-const mapWidth = MARKET_MAP[0]!.length;
+const mapWidth = mapFor()[0]!.length;
 const heroes = Object.keys(BALANCE.heroes) as Hero[];
 export default function App() {
   const [screen, setScreen] = useState<Screen>('home');
@@ -119,6 +122,14 @@ export default function App() {
   const [hero, setHero] = useState<Hero>('KOR');
   const [botDifficulty, setBotDifficulty] = useState<BotDifficulty>('easy');
   const [language, setLanguage] = useState<Language>('tr');
+  const [selectedMap, setSelectedMap] = useState<MapId>('market');
+  const [teamColorMode, setTeamColorMode] = useState<TeamColorMode>('standard');
+  const [lowGraphics, setLowGraphics] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [tutorialStatus, setTutorialStatus] = useState<'new' | 'skipped' | 'completed'>('new');
+  const [fullscreenError, setFullscreenError] = useState<string | null>(null);
+  const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
   const [revision, setRevision] = useState(0);
   const [gameLoading, setGameLoading] = useState(false);
   const [gameError, setGameError] = useState<string | null>(null);
@@ -137,6 +148,7 @@ export default function App() {
   const canvasRef = useRef<HTMLDivElement>(null);
   const touchRef = useRef<{ x: number; y: number } | null>(null);
   const text = copy[language];
+  const s6 = getStage6Copy(language);
   const updateAccountProfile = useCallback((profile: AccountProfile | null) => setAccountProfile(profile), []);
   const onlineAccess = canUseOnlineMode({
     configured: firebaseConfigured,
@@ -183,6 +195,45 @@ export default function App() {
   }, [updateAccountProfile]);
 
   useEffect(() => {
+    try {
+      const savedMap = localStorage.getItem('volta.map');
+      if (savedMap === 'market' || savedMap === 'harbor') setSelectedMap(savedMap);
+      const savedColors = localStorage.getItem('volta.team-colors');
+      if (savedColors === 'standard' || savedColors === 'deuteranopia' || savedColors === 'tritanopia') setTeamColorMode(savedColors);
+      setLowGraphics(localStorage.getItem('volta.low-graphics') === 'true');
+      setSoundEnabled(localStorage.getItem('volta.sound') !== 'false');
+      const savedTutorial = localStorage.getItem('volta.tutorial');
+      if (savedTutorial === 'skipped' || savedTutorial === 'completed') setTutorialStatus(savedTutorial);
+    } catch (error) {
+      console.warn('Local preferences are unavailable.', error);
+    }
+    if ('serviceWorker' in navigator && import.meta.env.MODE === 'production') {
+      void navigator.serviceWorker.register('/service-worker.js').catch(error => {
+        console.error('Offline shell registration failed.', error);
+      });
+    }
+    const onInstall = (event: Event): void => {
+      event.preventDefault();
+      setInstallPrompt(event);
+    };
+    window.addEventListener('beforeinstallprompt', onInstall);
+    return () => window.removeEventListener('beforeinstallprompt', onInstall);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = language;
+    document.documentElement.dataset.teamColors = teamColorMode;
+    try {
+      localStorage.setItem('volta.map', selectedMap);
+      localStorage.setItem('volta.team-colors', teamColorMode);
+      localStorage.setItem('volta.low-graphics', String(lowGraphics));
+      localStorage.setItem('volta.sound', String(soundEnabled));
+    } catch (error) {
+      console.warn('Local preferences could not be saved.', error);
+    }
+  }, [language, lowGraphics, selectedMap, soundEnabled, teamColorMode]);
+
+  useEffect(() => {
     if (!['online', 'lobby'].includes(screen) || onlineAccess) return;
     networkRef.current?.dispose();
     networkRef.current = null;
@@ -196,10 +247,52 @@ export default function App() {
     networkRef.current = null;
     setLobby(null);
     setRoomCode(undefined);
-    stateRef.current = createMatch(hero, Date.now(), botDifficulty);
+    stateRef.current = createMatch(hero, Date.now(), botDifficulty, selectedMap);
     inputRef.current = emptyInput();
     setScreen('match');
     setRevision(value => value + 1);
+  }
+
+  function startPractice(mode: 'tutorial' | 'range'): void {
+    networkRef.current?.dispose();
+    networkRef.current = null;
+    setLobby(null);
+    setRoomCode(undefined);
+    stateRef.current = createPracticeMatch(hero, selectedMap, mode);
+    inputRef.current = emptyInput();
+    setScreen('match');
+    setSettingsOpen(false);
+    setFullscreenError(null);
+    setRevision(value => value + 1);
+  }
+
+  function skipTutorial(): void {
+    setTutorialStatus('skipped');
+    try {
+      localStorage.setItem('volta.tutorial', 'skipped');
+    } catch (error) {
+      console.warn('Tutorial status could not be saved.', error);
+    }
+  }
+
+  async function toggleFullscreen(): Promise<void> {
+    setFullscreenError(null);
+    try {
+      if (!document.fullscreenElement) await document.documentElement.requestFullscreen();
+      else await document.exitFullscreen();
+      const orientation = globalThis.screen.orientation as ScreenOrientation & { lock?: (orientation: string) => Promise<void> };
+      if (document.fullscreenElement && orientation.lock) await orientation.lock('landscape');
+    } catch (error) {
+      console.warn('Fullscreen or landscape lock is unavailable.', error);
+      setFullscreenError(s6.fullscreenFailed);
+    }
+  }
+
+  async function installApp(): Promise<void> {
+    const prompt = installPrompt as (Event & { prompt?: () => Promise<void> }) | null;
+    if (!prompt?.prompt) return;
+    await prompt.prompt();
+    setInstallPrompt(null);
   }
 
   function createOnlineClient(): OnlineGameClient {
@@ -322,7 +415,18 @@ export default function App() {
           network.sendInput(inputRef.current);
           const renderState = network.getRenderState();
           if (renderState) stateRef.current = renderState;
-        } else tickGame(stateRef.current, inputRef.current);
+        } else {
+          tickGame(stateRef.current, inputRef.current);
+          if (stateRef.current.trainingMode === 'tutorial' &&
+            tutorialStepIndex(stateRef.current) === TUTORIAL_STEP_COUNT && tutorialStatus !== 'completed') {
+            setTutorialStatus('completed');
+            try {
+              localStorage.setItem('volta.tutorial', 'completed');
+            } catch (error) {
+              console.warn('Tutorial status could not be saved.', error);
+            }
+          }
+        }
         inputRef.current.skill1 = false;
         inputRef.current.skill2 = false;
         inputRef.current.ultimate = false;
@@ -335,7 +439,7 @@ export default function App() {
       inputRef.current.echo = undefined;
     }, 1000 / BALANCE.tickRate);
     return () => window.clearInterval(interval);
-  }, [screen]);
+  }, [screen, tutorialStatus]);
 
   useEffect(() => {
     if (screen !== 'match' || !canvasRef.current) return;
@@ -353,9 +457,9 @@ export default function App() {
         width: mapWidth * tileSize,
         height: Math.round((mapWidth * tileSize) * 9 / 16),
         backgroundColor: '#26313c',
-        render: { antialias: true, pixelArt: false },
+        render: { antialias: !lowGraphics, pixelArt: false, powerPreference: lowGraphics ? 'low-power' : 'high-performance' },
         scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
-        scene: [new sceneModule.BattleScene(stateRef, inputRef, language)],
+        scene: [new sceneModule.BattleScene(stateRef, inputRef, language, lowGraphics, teamColorMode, soundEnabled)],
       });
       destroyGame = () => game.destroy(true);
       setGameLoading(false);
@@ -369,7 +473,7 @@ export default function App() {
       cancelled = true;
       destroyGame?.();
     };
-  }, [screen, language]);
+  }, [screen, language, lowGraphics, teamColorMode, soundEnabled]);
 
   function hold(key: 'fire' | 'interact' | 'reload' | 'skill1' | 'skill2' | 'ultimate' | 'cancel', active: boolean): void {
     switch (key) {
@@ -461,6 +565,8 @@ export default function App() {
           <div className="offline-pill"><i />{text.offline}</div>
           <div className="home-header-actions">
             {firebaseConfigured && <button className="text-button" onClick={() => setScreen('account')}>{text.account}</button>}
+            {installPrompt && <button className="text-button" onClick={() => void installApp()}>{s6.installApp}</button>}
+            <button className="text-button" onClick={() => setSettingsOpen(value => !value)}>{s6.settings}</button>
             <button className="language-toggle" onClick={() => setLanguage(language === 'tr' ? 'en' : 'tr')}>{language.toUpperCase()} / {language === 'tr' ? 'EN' : 'TR'}</button>
           </div>
         </header>
@@ -468,9 +574,34 @@ export default function App() {
           <div className="eyebrow">{text.division} <span>01 / 07</span></div>
           <h1>{text.title}<span className="title-dot">.</span></h1>
           <p>{text.subtitle}</p>
-          <div className="season-tag"><span className="sun-mark">✳</span> CORE RUSH <span className="tag-divider">/</span> {text.map}</div>
+          <div className="season-tag"><span className="sun-mark">✳</span> CORE RUSH <span className="tag-divider">/</span> {selectedMap === 'harbor' ? s6.harborMap : s6.marketMap}</div>
         </section>
+        {settingsOpen && <section className="settings-panel" aria-label={s6.settings}>
+          <div className="settings-heading"><h2>{s6.accessibility}</h2><button className="text-button" onClick={() => setSettingsOpen(false)}>{s6.closeSettings}</button></div>
+          <label className="settings-field">{s6.teamColors}
+            <select value={teamColorMode} onChange={event => setTeamColorMode(event.target.value as TeamColorMode)}>
+              <option value="standard">{s6.colorsStandard}</option><option value="deuteranopia">{s6.colorsDeuteranopia}</option><option value="tritanopia">{s6.colorsTritanopia}</option>
+            </select>
+          </label>
+          <label className="settings-check"><input type="checkbox" checked={lowGraphics} onChange={event => setLowGraphics(event.target.checked)} />
+            <span><b>{s6.lowGraphics}</b><small>{s6.lowGraphicsDescription}</small></span>
+          </label>
+          <label className="settings-check"><input type="checkbox" checked={soundEnabled} onChange={event => setSoundEnabled(event.target.checked)} />
+            <span><b>{s6.sound}</b></span>
+          </label>
+        </section>}
         <section className="selection-panel">
+          <div className="map-select">
+            <div className="section-head"><div><span className="section-kicker">00 — {s6.mapSelection}</span><h2>{s6.mapSelection}</h2></div></div>
+            <div className="map-options" role="group" aria-label={s6.mapSelection}>
+              <button className={`map-option ${selectedMap === 'market' ? 'selected' : ''}`} aria-pressed={selectedMap === 'market'} onClick={() => setSelectedMap('market')}>
+                <b>{s6.marketMap}</b><small>{s6.marketDescription}</small>
+              </button>
+              <button className={`map-option ${selectedMap === 'harbor' ? 'selected' : ''}`} aria-pressed={selectedMap === 'harbor'} onClick={() => setSelectedMap('harbor')}>
+                <b>{s6.harborMap}</b><small>{s6.harborDescription}</small>
+              </button>
+            </div>
+          </div>
           <div className="section-head">
             <div><span className="section-kicker">01 — {text.selection}</span><h2>{text.select}</h2></div>
             <span className="selection-count">01 <b>/</b> 08</span>
@@ -502,6 +633,15 @@ export default function App() {
             </div></div>
             <button className="primary-button" onClick={startMatch}><span>{text.start}</span><span className="button-arrow">↗</span></button>
           </div>
+          <section className="stage6-modes" aria-label={s6.tutorialTitle}>
+            <div><b>{tutorialStatus === 'completed' ? s6.tutorialStatusCompleted : tutorialStatus === 'skipped' ? s6.tutorialStatusSkipped : s6.tutorialStatusNew}</b>
+              <p>{s6.tutorialMove} {s6.tutorialFire} {s6.tutorialPrecisionTitle} · {s6.tutorialSkillTitle} · {s6.tutorialCoreTitle}</p></div>
+            <div className="stage6-actions">
+              <button className="secondary-button" onClick={() => startPractice('tutorial')}>{tutorialStatus === 'new' ? s6.startTutorial : s6.replayTutorial}</button>
+              {tutorialStatus === 'new' && <button className="text-button" onClick={skipTutorial}>{s6.skipTutorial}</button>}
+              <button className="secondary-button" onClick={() => startPractice('range')}>{s6.trainingRange}</button>
+            </div>
+          </section>
           {onlineAccess && <button className="text-button online-entry" onClick={() => { setNetworkError(null); setScreen('online'); }}>{text.online}</button>}
         </section>
         <footer className="home-footer">
@@ -596,6 +736,7 @@ export default function App() {
   }
 
   if (!state || !player) return null;
+  const gameMap = mapFor(state.mapId);
   const objective = state.core.status === 'planted'
     ? player.team === state.attackers ? text.protect : text.defuse
     : player.team === state.attackers ? text.plant : text.protect;
@@ -607,7 +748,7 @@ export default function App() {
   const coreKnown = state.core.status === 'planted' ||
     state.core.status === 'carried' && (carrier?.team === player.team || carrier !== undefined && visible.includes(carrier)) ||
     state.core.status === 'dropped' && player.team === state.attackers && tileVisible(state, player.team, state.core);
-  const objectivePoint = coreKnown ? state.core : closestSite(player);
+  const objectivePoint = coreKnown ? state.core : closestSite(player, state.mapId);
   const echoRevealed = state.players.filter(actor => actor.alive && actor.team !== player.team &&
     state.echoMarkers.some(marker => marker.ownerTeam === player.team && marker.reveal > 0 &&
       Math.hypot(actor.x - marker.x, actor.y - marker.y) <= BALANCE.echo.radius));
@@ -616,11 +757,11 @@ export default function App() {
   const rosterEntries = networkRef.current ? state.players : bots;
 
   return (
-    <main className="match-shell" data-revision={revision}>
+    <main className="match-shell" data-revision={revision} data-team-colors={teamColorMode}>
       <div className="game-viewport" ref={canvasRef} />
       {(gameLoading || gameError) && (
         <div className={`game-load-status${gameError ? ' error' : ''}`} role={gameError ? 'alert' : 'status'}>
-          {gameError ? `Game failed to load: ${gameError}` : language === 'tr' ? 'OYUN YÜKLENİYOR' : 'LOADING GAME'}
+          {gameError ? `${text.errorGeneric} ${gameError}` : language === 'tr' ? 'OYUN YÜKLENİYOR' : 'LOADING GAME'}
         </div>
       )}
       {networkRef.current && networkStatus !== 'connected' && state.phase !== 'finished' &&
@@ -631,29 +772,41 @@ export default function App() {
       <header className="match-header">
         <button className="exit-button" onClick={() => {
           if (networkRef.current) exitOnline();
-          else setScreen('home');
+          else {
+            if (state.trainingMode === 'tutorial' && tutorialStepIndex(state) < TUTORIAL_STEP_COUNT) skipTutorial();
+            stateRef.current = null;
+            setScreen('home');
+          }
         }} aria-label={text.back}>←</button>
+        <button className="fullscreen-button" onClick={() => void toggleFullscreen()} aria-label={s6.fullscreen} title={s6.fullscreen}>⛶</button>
         <div className="match-brand"><b>VOLTA<span>·</span>CORE</b><small>{networkRef.current ? text.onlineLabel : text.offline}</small></div>
         <div className="round-score"><div><span className="team-dot sun-dot" />{state.score.sun}</div><span className="score-separator">:</span><div>{state.score.moon}<span className="team-dot moon-dot" /></div><small>{text.round} {state.round}/5</small></div>
-        <div className="round-clock"><span>{state.phase === 'hero-select' ? `${Math.ceil(state.phaseTime)}s` : `${minutes}:${seconds}`}</span><small>{state.phase === 'hero-select' ? text.draft : state.phase === 'preparation' ? text.preparation : side}</small></div>
+        <div className="round-clock">
+          <span>{state.trainingMode === 'range' ? '∞' : state.phase === 'hero-select' ? `${Math.ceil(state.phaseTime)}s` : `${minutes}:${seconds}`}</span>
+          <small>{state.trainingMode === 'tutorial' ? s6.tutorialTitle
+            : state.trainingMode === 'range' ? s6.trainingRange
+              : state.phase === 'hero-select' ? text.draft : state.phase === 'preparation' ? text.preparation : side}</small>
+        </div>
         <div className="objective-chip"><small>{text.objective}</small><b>{objective}</b><span className="objective-pip" /></div>
       </header>
 
-      <aside className="roster-panel"><span className="roster-title">{text.map} <i>·</i> {side}</span>{rosterEntries.map(actor => <div key={actor.id} className={`roster-entry ${actor.team === player.team ? 'ally' : ''}`}><span className="roster-glyph">{actor.hero.slice(0, 1)}</span><span>{actor.isBot ? actor.hero : actor.name}</span>{actor.isBot && <b>{text.bot}</b>}<i className={actor.alive ? 'alive' : 'down'} /></div>)}</aside>
+      <aside className="roster-panel"><span className="roster-title">{state.mapId === 'harbor' ? s6.harborMap : s6.marketMap} <i>·</i> {side}</span>{rosterEntries.map(actor => <div key={actor.id} className={`roster-entry ${actor.team === player.team ? 'ally' : ''}`}><span className="roster-glyph">{actor.hero.slice(0, 1)}</span><span>{actor.isBot ? actor.hero : actor.name}</span>{actor.isBot && <b>{text.bot}</b>}<i className={actor.alive ? 'alive' : 'down'} /></div>)}</aside>
 
-      <aside className="mini-map" aria-label={text.map}>
-        <div className="mini-map-label">{text.map} <span>· CORE RUSH</span></div>
-        <svg viewBox={`0 0 ${mapWidth} ${MARKET_MAP.length}`} role="img" aria-label={text.map}>
-          <rect width={mapWidth} height={MARKET_MAP.length} fill="#3f4a4a" />
-          {MARKET_MAP.flatMap((row, y) => [...row].flatMap((tile, x) => {
+      <aside className="mini-map" aria-label={state.mapId === 'harbor' ? s6.harborMap : s6.marketMap}>
+        <div className="mini-map-label">{state.mapId === 'harbor' ? s6.harborMap : s6.marketMap} <span>· CORE RUSH</span></div>
+        <svg viewBox={`0 0 ${mapWidth} ${gameMap.length}`} role="img" aria-label={state.mapId === 'harbor' ? s6.harborMap : s6.marketMap}>
+          <rect width={mapWidth} height={gameMap.length} fill={state.mapId === 'harbor' ? '#33404a' : '#3f4a4a'} />
+          {gameMap.flatMap((row, y) => [...row].flatMap((tile, x) => {
             if (tile === '#') return [<rect key={`${x}-${y}`} x={x} y={y} width="1" height="1" fill="#202a34" />];
             if (tile === 'b') return [<rect key={`${x}-${y}`} x={x} y={y} width="1" height="1" fill="#687a52" />];
             if (tile === 'A' || tile === 'B') return [<rect key={`${x}-${y}`} x={x} y={y} width="1" height="1" fill={tile === 'A' ? '#b69a5d' : '#a7794b'} />];
             return [];
           }))}
           {state.players.filter(actor => actor.alive && actor.team === player.team).map(actor =>
-            <circle key={actor.id} cx={actor.x} cy={actor.y} r={actor.human ? 0.48 : 0.33} fill={actor.human ? '#ffc83d' : '#54aaff'} stroke="#17202c" strokeWidth=".12" />)}
-          {minimapEnemies.map(actor => <circle key={actor.id} cx={actor.x} cy={actor.y} r=".36" fill="#ff625b" stroke="#17202c" strokeWidth=".12" />)}
+            <circle key={actor.id} cx={actor.x} cy={actor.y} r={actor.human ? 0.48 : 0.33} fill={actor.human ? '#ffc83d' : teamColorMode === 'tritanopia' ? '#42c89b' : '#52a9ff'} stroke="#17202c" strokeWidth=".12" />)}
+          {minimapEnemies.map(actor => teamColorMode === 'standard'
+            ? <circle key={actor.id} cx={actor.x} cy={actor.y} r=".36" fill="#ff625b" stroke="#17202c" strokeWidth=".12" />
+            : <path key={actor.id} d={`M ${actor.x} ${actor.y - 0.48} L ${actor.x + 0.43} ${actor.y + 0.34} L ${actor.x - 0.43} ${actor.y + 0.34} Z`} fill="#f2a43a" stroke="#17202c" strokeWidth=".12" />)}
           {coreKnown && <path d={`M ${state.core.x} ${state.core.y - 0.48} L ${state.core.x + 0.42} ${state.core.y} L ${state.core.x} ${state.core.y + 0.48} L ${state.core.x - 0.42} ${state.core.y} Z`} fill="#ffc83d" stroke="#17202c" strokeWidth=".1" />}
         </svg>
       </aside>
@@ -661,12 +814,36 @@ export default function App() {
 
       <div className="objective-marker" style={{ left: `${Math.max(15, Math.min(85, 50 + (objectivePoint.x - player.x) * 2.5))}%` }}><span>◆</span><b>{state.core.status === 'planted' ? 'CORE' : 'A / B'}</b><i /></div>
       <div className="visibility-note">{visible.length ? `${visible.length} ${text.visible}` : text.cleanSight}</div>
+      {fullscreenError && <div className="fullscreen-note" role="status">{fullscreenError}</div>}
+      {state.trainingMode === 'tutorial' && <section className="training-coach" role="status" aria-live="polite">
+        <div className="training-coach-head"><b>{s6.tutorialTitle}</b><span>{s6.tutorialStep} {Math.min(tutorialStepIndex(state) + 1, TUTORIAL_STEP_COUNT)} / {TUTORIAL_STEP_COUNT} · {s6.tutorialTimer} {Math.ceil(state.roundTime)}s</span></div>
+        <h2>{tutorialStepIndex(state) === TUTORIAL_STEP_COUNT ? s6.tutorialDone : [
+          s6.tutorialMoveTitle, s6.tutorialFireTitle, s6.tutorialPrecisionTitle, s6.tutorialSkillTitle, s6.tutorialCoreTitle,
+        ][tutorialStepIndex(state)]}</h2>
+        <p>{tutorialStepIndex(state) === TUTORIAL_STEP_COUNT ? s6.tutorialFinished : [
+          s6.tutorialMove, s6.tutorialFire, s6.tutorialPrecision, s6.tutorialSkill, s6.tutorialCore,
+        ][tutorialStepIndex(state)]}</p>
+        <button className="text-button" onClick={() => {
+          if (tutorialStepIndex(state) < TUTORIAL_STEP_COUNT) skipTutorial();
+          stateRef.current = null;
+          setScreen('home');
+        }}>{s6.tutorialSkipMatch}</button>
+      </section>}
+      {state.trainingMode === 'range' && <section className="training-coach" role="status">
+        <div className="training-coach-head"><b>{s6.trainingRange}</b><span>{s6.trainingTargets}: {state.players.filter(actor => actor.isBot && actor.team !== player.team).length}</span></div>
+        <p>{s6.trainingInstructions}</p>
+        <div className="training-coach-actions">
+          <button className="text-button" onClick={() => startPractice('range')}>{s6.trainingReset}</button>
+          <button className="text-button" onClick={() => { stateRef.current = null; setScreen('home'); }}>{s6.trainingExit}</button>
+        </div>
+      </section>}
+      {window.matchMedia('(orientation: portrait)').matches && <div className="landscape-note">{s6.landscapeHint}</div>}
 
       {state.phase === 'preparation' && <div className="phase-toast"><span>{text.preparation}</span><b>{Math.ceil(state.phaseTime)}s</b></div>}
       {state.phase === 'round-result' && <div className="phase-toast round-toast"><span>{text.round} {state.round} · {state.roundWinner === player.team ? text.victory : text.defeat}</span><b>+</b></div>}
       {state.phase === 'hero-select' && <div className="draft-overlay">
         <section className="draft-card" aria-label={text.draft}>
-          <header><div><small>{text.draft} · {text.map}</small><h2>{text.select}</h2></div><b>{Math.ceil(state.phaseTime)}s</b></header>
+          <header><div><small>{text.draft} · {state.mapId === 'harbor' ? s6.harborMap : s6.marketMap}</small><h2>{text.select}</h2></div><b>{Math.ceil(state.phaseTime)}s</b></header>
           <div className="draft-roster">{state.players.filter(actor => actor.team === player.team).map(actor =>
             <span key={actor.id} className={actor.human ? 'human-pick' : ''}>{actor.hero}{actor.isBot ? ` · ${text.bot}` : actor.human ? '' : ` · ${actor.name}`}</span>)}</div>
           <div className="draft-heroes">{heroes.map(item => <button key={item} className={player.hero === item ? 'selected' : ''} style={{ '--hero-color': heroCopy[item].color } as React.CSSProperties}

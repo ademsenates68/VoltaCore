@@ -1,4 +1,5 @@
 interface ImportMetaEnv {
+  readonly MODE: string;
   readonly VITE_GAME_SERVER_URL?: string;
   readonly VITE_FIREBASE_API_KEY?: string;
   readonly VITE_FIREBASE_AUTH_DOMAIN?: string;

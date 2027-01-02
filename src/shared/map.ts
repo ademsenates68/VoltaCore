@@ -22,20 +22,48 @@ export const MARKET_MAP = [
   '###############################',
 ] as const;
 
+export const HARBOR_MAP = [
+  '###############################',
+  '#..............D..............#',
+  '#..............D..............#',
+  '#...####...##.....##...####...#',
+  '#.AAA......##.....##......BBB.#',
+  '#.AAA..##.............##..BBB.#',
+  '#.AAA..##....#####....##..BBB.#',
+  '#............#####............#',
+  '#...###.................###...#',
+  '#...###...##..###..##...###...#',
+  '#.........##..###..##.........#',
+  '#.....bb...............bb.....#',
+  '#..##.bb...###...###...bb.##..#',
+  '#..##......###...###......##..#',
+  '#.......##...........##.......#',
+  '#...bb..##....###....##..bb...#',
+  '#...bb........###........bb...#',
+  '#......###...........###......#',
+  '#..............T..............#',
+  '#..............T..............#',
+  '###############################',
+] as const;
+
+export type MapId = 'market' | 'harbor';
+export const MAPS = { market: MARKET_MAP, harbor: HARBOR_MAP } as const;
+export const mapFor = (id: MapId = 'market'): readonly string[] => MAPS[id];
+
 export type Cell = '#' | '.' | 'b' | 'A' | 'B' | 'D' | 'T';
 export type Point = { x: number; y: number };
 
-export function cellAt(x: number, y: number): string {
+export function cellAt(x: number, y: number, mapId: MapId = 'market'): string {
   const col = Math.floor(x);
   const row = Math.floor(y);
-  return MARKET_MAP[row]?.[col] ?? '#';
+  return mapFor(mapId)[row]?.[col] ?? '#';
 }
 
-export function isWalkable(x: number, y: number): boolean {
-  return cellAt(x, y) !== '#';
+export function isWalkable(x: number, y: number, mapId: MapId = 'market'): boolean {
+  return cellAt(x, y, mapId) !== '#';
 }
 
-export function lineOfSight(from: Point, to: Point): boolean {
+export function lineOfSight(from: Point, to: Point, mapId: MapId = 'market'): boolean {
   let x0 = Math.floor(from.x);
   let y0 = Math.floor(from.y);
   const x1 = Math.floor(to.x);
@@ -56,33 +84,42 @@ export function lineOfSight(from: Point, to: Point): boolean {
       error += dx;
       y0 += sy;
     }
-    if ((x0 !== x1 || y0 !== y1) && cellAt(x0 + 0.5, y0 + 0.5) === '#') return false;
+    if ((x0 !== x1 || y0 !== y1) && cellAt(x0 + 0.5, y0 + 0.5, mapId) === '#') return false;
   }
   return true;
 }
 
-export function mapValidationErrors(): string[] {
+export function mapValidationErrors(map: readonly string[] = MARKET_MAP): string[] {
   const errors: string[] = [];
-  if (MARKET_MAP.length !== 21) errors.push(`Expected 21 rows, received ${MARKET_MAP.length}`);
-  MARKET_MAP.forEach((row, index) => {
+  if (map.length !== 21) errors.push(`Expected 21 rows, received ${map.length}`);
+  map.forEach((row, index) => {
     if (row.length !== 31) errors.push(`Row ${index + 1} has ${row.length} columns, expected 31`);
     if (/[^#.bABDT]/.test(row)) errors.push(`Row ${index + 1} has an unsupported tile`);
   });
   return errors;
 }
 
-export const SITE_CELLS = {
-  A: MARKET_MAP.flatMap((row, y) => [...row].flatMap((cell, x) => cell === 'A' ? [{ x: x + 0.5, y: y + 0.5 }] : [])),
-  B: MARKET_MAP.flatMap((row, y) => [...row].flatMap((cell, x) => cell === 'B' ? [{ x: x + 0.5, y: y + 0.5 }] : [])),
-};
+export function siteCells(mapId: MapId = 'market'): { A: Point[]; B: Point[] } {
+  const map = mapFor(mapId);
+  return {
+    A: map.flatMap((row, y) => [...row].flatMap((cell, x) => cell === 'A' ? [{ x: x + 0.5, y: y + 0.5 }] : [])),
+    B: map.flatMap((row, y) => [...row].flatMap((cell, x) => cell === 'B' ? [{ x: x + 0.5, y: y + 0.5 }] : [])),
+  };
+}
 
-export const SPAWN_CELLS = {
-  defenders: MARKET_MAP.flatMap((row, y) => [...row].flatMap((cell, x) => cell === 'D' ? [{ x: x + 0.5, y: y + 0.5 }] : [])),
-  attackers: MARKET_MAP.flatMap((row, y) => [...row].flatMap((cell, x) => cell === 'T' ? [{ x: x + 0.5, y: y + 0.5 }] : [])),
-};
+export function spawnCells(mapId: MapId = 'market'): { defenders: Point[]; attackers: Point[] } {
+  const map = mapFor(mapId);
+  return {
+    defenders: map.flatMap((row, y) => [...row].flatMap((cell, x) => cell === 'D' ? [{ x: x + 0.5, y: y + 0.5 }] : [])),
+    attackers: map.flatMap((row, y) => [...row].flatMap((cell, x) => cell === 'T' ? [{ x: x + 0.5, y: y + 0.5 }] : [])),
+  };
+}
 
-export function closestSite(point: Point): Point {
-  const sites = [...SITE_CELLS.A, ...SITE_CELLS.B];
+export const SITE_CELLS = siteCells();
+export const SPAWN_CELLS = spawnCells();
+
+export function closestSite(point: Point, mapId: MapId = 'market'): Point {
+  const sites = [...siteCells(mapId).A, ...siteCells(mapId).B];
   return sites.reduce((best, site) => distance(point, site) < distance(point, best) ? site : best, sites[0]!);
 }
 
@@ -90,7 +127,11 @@ export function distance(a: Point, b: Point): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-export function pathStep(from: Point, to: Point, canEnter: (x: number, y: number) => boolean = isWalkable): Point {
+export function pathStep(
+  from: Point,
+  to: Point,
+  canEnter: (x: number, y: number) => boolean = (x, y) => isWalkable(x, y),
+): Point {
   const startX = Math.floor(from.x);
   const startY = Math.floor(from.y);
   const goalX = Math.floor(to.x);

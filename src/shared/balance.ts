@@ -1,5 +1,7 @@
 export const BALANCE = {
   tickRate: 30,
+  graphics: { lowDrawRate: 20 },
+  tutorial: { durationSeconds: 90, movementDistance: 1.5, movementMarkerDistance: 2.2 },
   round: {
     heroSelection: 20,
     preparation: 6,

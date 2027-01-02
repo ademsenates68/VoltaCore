@@ -1,5 +1,5 @@
 import type { Hero, } from './balance';
-import type { Point } from './map';
+import type { MapId, Point } from './map';
 
 export type Team = 'sun' | 'moon';
 export type BotDifficulty = 'easy' | 'normal' | 'hard';
@@ -46,6 +46,8 @@ export interface PlayerState {
   weaponCharge: number;
   stationaryTime: number;
   shotsFired: number;
+  skillCasts?: number;
+  precisionHits?: number;
   matchDamageDealt: number;
   matchEliminations: number;
   matchObjectiveActions: number;
@@ -112,6 +114,8 @@ export interface AbilityEffect extends Point {
 
 export interface MatchState {
   players: PlayerState[];
+  mapId?: MapId;
+  trainingMode?: 'tutorial' | 'range';
   phase: MatchPhase;
   botDifficulty: BotDifficulty;
   round: number;

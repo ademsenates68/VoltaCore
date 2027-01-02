@@ -1,6 +1,6 @@
 # VOLTA CORE
 
-VoltaCore is a tactical 3v3 Core Rush game. Offline matches use the deterministic local simulation and real bots. Stages 3–5 add custom/casual/ranked online flows, Firebase accounts, social features, and server-authoritative progression. Account and online entry remain disabled unless Firebase web configuration and at least one Auth provider are explicitly enabled. This checkout contains no Firebase project credentials, so no online identity or sample leaderboard is fabricated.
+VoltaCore is a tactical 3v3 Core Rush game. Offline matches use the deterministic local simulation and real bots. Stages 3–5 add custom/casual/ranked online flows, Firebase accounts, social features, and server-authoritative progression. Stage 6 adds a real-state tutorial and training range, selectable Çarşı/Liman maps, display/accessibility settings, and an installable offline PWA shell. Account and online entry remain disabled unless Firebase web configuration and at least one Auth provider are explicitly enabled. This checkout contains no Firebase project credentials, so no online identity or sample leaderboard is fabricated.
 
 ## Requirements
 
@@ -71,7 +71,15 @@ npm run preview
 - Desktop: WASD move, mouse aim/fire, R reload, E interact, 1/2 skills, Q ultimate.
 - Touch: left movement stick; right-side fire, reload, interaction, skill, and ultimate buttons. Drag in the play area to aim.
 - During a round, hold E at a site to plant or beside a planted Core to defuse. A dead player can tap a map point to send their once-per-round Echo.
+- The home screen offers a replayable 90-second tutorial, a skippable onboarding choice, and a no-reward training range with stationary BOT targets. Tutorial steps use local simulation state for movement, hits, skill casts, and Core planting.
+- Çarşı and Liman use their own 21×31 layouts, spawns, sites, visibility, collision, and callouts. Settings include team-color patterns, reduced visual effects, and synthesized sound on/off.
+
+## Installable offline app and TWA preparation
+
+The production build includes a standalone landscape manifest, standard/maskable SVG artwork, and a service worker that precaches the built app shell. Run `npm run build` followed by `npm run preview` over localhost or an HTTPS origin, open the app once, and use the browser's install flow when offered. Offline reload and physical-device behavior still require manual verification; the development server intentionally does not register the production worker.
+
+`twa/README.md` documents the Android Trusted Web Activity preparation steps. No Android package ID, signing key, certificate fingerprint, `assetlinks.json`, or Play Console release configuration is invented or included.
 
 ## Stage scope
 
-Stages 1–5 are implemented in code: offline bots, all eight heroes, local-network online play, gated Firebase account/social features, and server-authoritative ranked progression. Stage 5 is not production-configured; other maps, tutorial, PWA, and release deployment are not exposed. See `PROGRESS.md` for verified gate evidence and remaining manual checks.
+Stages 1–6 are implemented in code: offline bots, all eight heroes, local-network online play, gated Firebase account/social features, server-authoritative ranked progression, tutorial/training, Liman, accessibility settings, and the offline PWA shell. Firebase remains unconfigured. Physical-device/emulator installation, offline reload, small-screen/landscape review, target-device performance profiling, and TWA signing/release steps are still manual and are not marked complete. Stage 7 has not started. See `PROGRESS.md` for current validation evidence and the remaining gate.

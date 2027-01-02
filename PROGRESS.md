@@ -2,7 +2,7 @@
 
 ## Current scope
 
-Stages 1–5 from `GAME_SPEC.md` are implemented; Stage 5's emulator gate is locally verified. Stage 6 has not started. Firebase production configuration, Google OAuth, legal review, and the Stage 1 phone play-test remain manual items.
+Stages 1–6 from `GAME_SPEC.md` are implemented in code; Stage 6 automated checks and a local desktop-browser smoke check pass. Its physical install/offline/performance gate is still open, and Stage 7 has not started. Firebase production configuration, Google OAuth, legal review, and phone play-testing remain manual items.
 
 ## Stage 1 — Offline 3v3 bot match
 
@@ -168,3 +168,35 @@ Status: implemented; the Stage 5 local emulator gate passed. Firebase production
 - No live Firebase project, Google OAuth, production deployment, or real online match has been exercised; provider flags remain off without explicit configuration.
 - Emulator tests invoke season settlement directly and verify idempotency; the deployed Cloud Scheduler trigger and production runtime have not been exercised without a Firebase project.
 - Production runtime verification and physical phone testing remain outstanding as recorded above.
+
+## Stage 6 — Tutorial, training, Liman, polish, and PWA
+
+Status: implemented in code with automated validation and a local desktop-browser smoke check. The real-device/offline-install and TWA release gate remains open; Stage 7 has not started.
+
+### Evidence recorded
+
+- Added a 90-second tutorial entry, explicit skip and replay paths, and an endless training range. Tutorial progression reads the local `MatchState`: movement distance, fired shot, precision hit, successful skill cooldown, and planted Core. Training mode uses stationary, visibly labeled BOT targets, prevents practice targets from dying, keeps the range active, and does not award online progression.
+- Added Liman using the exact 21×31 grid from `GAME_SPEC.md`. `mapId` now follows the offline match state and drives team spawn points, objective sites, pathing, collision, sight checks, ability placement, map rendering, mini-map, and bilingual harbor/market callouts. Existing online matches default to Çarşı.
+- Added persisted standard/red-green/blue-yellow team color modes with non-color shape cues, reduced-effects graphics mode, and a sound on/off option. Low graphics lowers scene draw cadence, disables antialiasing and camera shake, and skips tile decoration while preserving gameplay warnings. Added short synthesized shot, precision-hit, skill, Core-plant, and movement cues; there are no copied/licensed samples or synthetic voice claims.
+- Added production PWA manifest metadata, standalone landscape display, standard/maskable SVG icons, fullscreen and landscape-lock request, safe-area CSS, and a same-origin service worker. `npm run build` runs `scripts/prepare-pwa.mjs`, which precaches the built root, index, script/style chunks, manifest, and icons under a content-derived cache version. The production preview's service worker controlled the browser page; static verification confirmed all 13 precache URLs exist, with two manifest icons and landscape orientation.
+- Local desktop browser smoke check on the production preview: Liman selection persisted as `volta.map=harbor`; the tutorial displayed the 90-second step coach and BOT targets; leaving the lesson returned to the menu with replay available; the training range showed three target BOTs and reset/exit controls. After a rebuild, browser reload verified that the updated service worker replaced the prior cached shell and rendered the current hashed bundle. This was not a phone, tablet, emulator, installed-PWA, or offline-reload test.
+- Added `twa/README.md` with the production-origin, package ID, Bubblewrap/PWABuilder, signing fingerprint, `assetlinks.json`, and closed-track testing steps. No package ID, signing key, certificate fingerprint, `assetlinks.json`, or Play Console state is fabricated.
+
+### Stage 6 automated gate checklist
+
+- [x] Tutorial exercise steps are connected to real movement, shot/hit, skill-cast, and Core state; skip/replay and practice modes work.
+- [x] Liman grid dimensions, map-specific match state, and training-mode gameplay are covered by focused tests.
+- [x] Two-language strings for Stage 6 UI and map callouts live in `src/i18n/stage6.ts`.
+- [x] Production build generates the installable manifest and precaches every built offline-shell resource.
+- [x] `npm test -- --run` — passed (7 files, 52 passed; 6 emulator-only tests skipped).
+- [x] `npm run typecheck` — passed.
+- [x] `npm run build` — passed; existing Phaser chunk-size advisory remains (1,208.43 kB minified, 332.40 kB gzip).
+- [ ] Physical-device/emulator install, offline reload, fullscreen/landscape, and small-screen review.
+- [ ] Target-device 60 FPS profiling. No supported device/emulator profiler result was collected in this session; performance target is unverified.
+
+### Manual release work (not marked complete)
+
+- Test installed PWA and offline reload on physical Android and iOS devices; inspect both locales and small-screen/menu/match layout.
+- Measure 60 FPS behavior on a representative target device/emulator; record the device, graphics mode, and profiler evidence.
+- For a TWA, choose the actual Android package ID and signing process, generate the project using the production HTTPS origin, publish the matching release-certificate `assetlinks.json`, and perform signed internal/closed-track install and trust verification. Keep private signing material out of this repository.
+- Complete Stage 1 phone play-test and the existing Firebase/OAuth/legal/production deployment tasks before a release claim.

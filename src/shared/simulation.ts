@@ -1,5 +1,5 @@
 import { BALANCE, type Hero } from './balance';
-import { cellAt, closestSite, distance, isWalkable, MARKET_MAP, pathStep, type Point, SPAWN_CELLS, SITE_CELLS } from './map';
+import { cellAt, closestSite, distance, isWalkable, lineOfSight, mapFor, pathStep, type MapId, type Point, siteCells, spawnCells } from './map';
 import type { AbilityEffect, BotDifficulty, EchoMarker, MatchState, PlayerInput, PlayerState, Team } from './model';
 
 const HEROES = Object.keys(BALANCE.heroes) as Hero[];
@@ -16,7 +16,7 @@ function makePlayer(id: string, team: Team, hero: Hero, human: boolean, x: numbe
     echoUsed: false, shotReveal: 0, skillCooldown: 0, skillCooldown2: 0, damageFlash: 0,
     blind: 0, rooted: 0, stunned: 0, slowTime: 0, slowMultiplier: 1, speedTime: 0, speedMultiplier: 1,
     shieldHp: 0, shieldTime: 0, shieldAngle: 0, weaponCharge: 0, stationaryTime: 0, shotsFired: 0,
-    matchDamageDealt: 0, matchEliminations: 0,
+    matchDamageDealt: 0, matchEliminations: 0, skillCasts: 0, precisionHits: 0,
     matchObjectiveActions: 0, matchEchoReveals: 0, matchHealing: 0,
     iceTrapsPlaced: 0, ultimateUsedThisRound: false, reviveProgress: 0, reviveInterrupted: false,
     ultimateCharge: BALANCE.ultimate.startingCharge, ultimateTime: 0, trapsPlaced: 0,
@@ -111,31 +111,78 @@ export function visibleAbilityEffects(state: MatchState, team: Team): AbilityEff
   });
 }
 
-function spawnFor(isAttacker: boolean, index: number): Point {
-  const list = isAttacker ? SPAWN_CELLS.attackers : SPAWN_CELLS.defenders;
+function spawnFor(isAttacker: boolean, index: number, mapId: MapId = 'market'): Point {
+  const cells = spawnCells(mapId);
+  const list = isAttacker ? cells.attackers : cells.defenders;
   const center = list[Math.floor(list.length / 2)]!;
   const shift = index - 1;
   return { x: center.x + shift, y: center.y };
 }
 
-export function createMatch(hero: Hero = 'KOR', seed = Date.now(), botDifficulty: BotDifficulty = 'easy'): MatchState {
+export function createMatch(
+  hero: Hero = 'KOR',
+  seed = Date.now(),
+  botDifficulty: BotDifficulty = 'easy',
+  mapId: MapId = 'market',
+): MatchState {
   const attackers: Team = seed % 2 === 0 ? 'sun' : 'moon';
   const players: PlayerState[] = [];
   const rosters = { sun: teamRoster(hero, seed), moon: teamRoster(undefined, seed + 1) };
   for (const team of ['sun', 'moon'] as const) {
     for (let index = 0; index < 3; index++) {
       const selected = rosters[team][index]!;
-      const spawn = spawnFor(team === attackers, index);
+      const spawn = spawnFor(team === attackers, index, mapId);
       players.push(makePlayer(`${team}-${index}`, team, selected, team === 'sun' && index === 0, spawn.x, spawn.y));
     }
   }
   const carrier = players.find(player => player.team === attackers)!;
   return {
-    players, phase: 'hero-select', botDifficulty, round: 1, score: { sun: 0, moon: 0 }, attackers, startingAttackers: attackers,
+    players, mapId, phase: 'hero-select', botDifficulty, round: 1, score: { sun: 0, moon: 0 }, attackers, startingAttackers: attackers,
     roundTime: BALANCE.round.duration, phaseTime: BALANCE.round.heroSelection,
     core: { status: 'carried', carrierId: carrier.id, x: carrier.x, y: carrier.y, fuse: 0, defuseProgress: 0 },
     echoMarkers: [], smokeFields: [], abilityEffects: [], notices: [],
   };
+}
+
+export function createPracticeMatch(
+  hero: Hero = 'KOR',
+  mapId: MapId = 'market',
+  mode: 'tutorial' | 'range' = 'range',
+): MatchState {
+  const state = createMatch(hero, 2, 'easy', mapId);
+  const human = state.players.find(player => player.human)!;
+  state.attackers = human.team;
+  state.startingAttackers = human.team;
+  state.phase = 'active';
+  state.phaseTime = BALANCE.tutorial.durationSeconds;
+  state.roundTime = BALANCE.tutorial.durationSeconds;
+  state.trainingMode = mode;
+  const spawn = spawnFor(true, 1, mapId);
+  human.x = spawn.x;
+  human.y = spawn.y;
+  const carrier = human;
+  state.core = { status: 'carried', carrierId: carrier.id, x: carrier.x, y: carrier.y, fuse: 0, defuseProgress: 0 };
+  const map = mapFor(mapId);
+  const targetPoints = map.flatMap((row, y) => [...row].flatMap((cell, x) => {
+    const point = { x: x + 0.5, y: y + 0.5 };
+    return cell !== '#' && distance(point, human) >= 3 && distance(point, human) <= 7
+      ? [point] : [];
+  })).filter(point => lineOfSight(human, point, mapId))
+    .sort((a, b) => distance(human, a) - distance(human, b));
+  const practiceSpawns: Point[] = [];
+  for (const point of targetPoints) {
+    if (practiceSpawns.every(existing => distance(existing, point) >= 2.2)) practiceSpawns.push(point);
+    if (practiceSpawns.length === 3) break;
+  }
+  const enemies = state.players.filter(player => player.team !== human.team);
+  enemies.forEach((target, index) => {
+    const targetPoint = practiceSpawns[index] ?? targetPoints[0];
+    target.x = targetPoint?.x ?? human.x + (index + 2);
+    target.y = targetPoint?.y ?? human.y - 5;
+    target.hp = BALANCE.heroes[target.hero].hp;
+    target.name = `${target.hero} PRACTICE BOT`;
+  });
+  return state;
 }
 
 export function selectHero(state: MatchState, hero: Hero): boolean {
@@ -163,8 +210,9 @@ export function confirmHeroSelection(state: MatchState): boolean {
   return true;
 }
 
-function withinSite(point: Point): boolean {
-  return [...SITE_CELLS.A, ...SITE_CELLS.B].some(site => distance(point, site) <= BALANCE.core.interactionRange);
+function withinSite(point: Point, mapId: MapId = 'market'): boolean {
+  const sites = siteCells(mapId);
+  return [...sites.A, ...sites.B].some(site => distance(point, site) <= BALANCE.core.interactionRange);
 }
 
 function canSee(state: MatchState, viewer: PlayerState, target: PlayerState): boolean {
@@ -185,7 +233,7 @@ function canSee(state: MatchState, viewer: PlayerState, target: PlayerState): bo
     blackedOut ? BALANCE.skills.sisBlackout.vision :
       ownSmoke && viewer.hero === 'SIS' ? BALANCE.skills.sisSmoke.silhouetteRange : BALANCE.player.vision)) return false;
   if (!hasLineOfSight(state, viewer, target, viewer)) return false;
-  if (cellAt(target.x, target.y) === 'b' && range > BALANCE.player.bushRevealRadius && target.shotReveal <= 0) return false;
+  if (cellAt(target.x, target.y, state.mapId) === 'b' && range > BALANCE.player.bushRevealRadius && target.shotReveal <= 0) return false;
   return true;
 }
 
@@ -229,7 +277,7 @@ function hasLineOfSight(
   for (let index = 1; index < steps; index++) {
     const ratio = index / steps;
     const point = { x: from.x + (to.x - from.x) * ratio, y: from.y + (to.y - from.y) * ratio };
-    if (cellAt(point.x, point.y) === '#' || wallAt(state, point)) return false;
+    if (cellAt(point.x, point.y, state.mapId) === '#' || wallAt(state, point)) return false;
   }
   const sisSmokeVision = viewer?.hero === 'SIS' && distance(viewer, to) <= BALANCE.skills.sisSmoke.silhouetteRange;
   return !state.smokeFields.some(field => field !== ignoreSmoke && field.kind === 'smoke' &&
@@ -241,7 +289,7 @@ function hasLineOfSight(
 function walkableCircle(state: MatchState, x: number, y: number): boolean {
   const r = BALANCE.player.radius;
   const corners = [{ x: x - r, y: y - r }, { x: x + r, y: y - r }, { x: x - r, y: y + r }, { x: x + r, y: y + r }];
-  return corners.every(point => isWalkable(point.x, point.y) && !wallAt(state, point));
+  return corners.every(point => isWalkable(point.x, point.y, state.mapId) && !wallAt(state, point));
 }
 
 function movePlayer(state: MatchState, player: PlayerState, moveX: number, moveY: number, delta: number): void {
@@ -354,8 +402,11 @@ export function applyDamage(state: MatchState, target: PlayerState, damage: numb
     }
   }
   const appliedDamage = Math.min(target.hp, remainingDamage);
-  target.hp = Math.max(0, target.hp - remainingDamage);
+  target.hp = state.trainingMode && target.isBot
+    ? Math.max(1, target.hp - remainingDamage)
+    : Math.max(0, target.hp - remainingDamage);
   if (source && appliedDamage > 0) source.matchDamageDealt += appliedDamage;
+  if (source && precision && appliedDamage > 0) source.precisionHits = (source.precisionHits ?? 0) + 1;
   target.lastDamage = remainingDamage;
   target.lastHitPrecision = precision;
   if (remainingDamage > 0) {
@@ -405,7 +456,7 @@ function botInput(state: MatchState, player: PlayerState): PlayerInput {
     .filter(ally => !ally.alive && ally.team === player.team && distance(player, ally) <= BALANCE.skills.umayRevive.range)
     .sort((a, b) => distance(player, a) - distance(player, b))[0];
   const carrierReadyToPlant = state.core.status === 'carried' && state.core.carrierId === player.id &&
-    isAttack(state, player.team) && withinSite(player);
+    isAttack(state, player.team) && withinSite(player, state.mapId);
   let goal: Point;
   if (target && distance(player, target) < BALANCE.bot.engageRange) goal = target;
   else if ((state.core.status === 'planted' && !isAttack(state, player.team)) ||
@@ -425,7 +476,7 @@ function botInput(state: MatchState, player: PlayerState): PlayerInput {
     direct = 0;
   }
   if (!carrierReadyToPlant && direct > BALANCE.bot.arriveRange) {
-    const step = pathStep(player, goal, (x, y) => isWalkable(x, y) && !wallAt(state, { x, y }));
+    const step = pathStep(player, goal, (x, y) => isWalkable(x, y, state.mapId) && !wallAt(state, { x, y }));
     const stepLength = Math.hypot(step.x, step.y) || 1;
     moveX = step.x / stepLength;
     moveY = step.y / stepLength;
@@ -712,7 +763,7 @@ function useSkillOne(state: MatchState, player: PlayerState, action: PlayerInput
     player.smokeRecharge = player.smokeCharges < 2 ? BALANCE.skills.sisSmoke.cooldown : 0;
     player.skillCooldown = BALANCE.skills.sisSmoke.cooldown;
   } else if (player.hero === 'KILIT' && player.trapsPlaced < BALANCE.skills.kilitTrap.limit &&
-    cellAt(aim.x, aim.y) !== '#' && distance(player, aim) <= BALANCE.skills.kilitTrap.placementRange) {
+    cellAt(aim.x, aim.y, state.mapId) !== '#' && distance(player, aim) <= BALANCE.skills.kilitTrap.placementRange) {
     state.smokeFields.push({
       ...aim, kind: 'trap', radius: BALANCE.skills.kilitTrap.radius,
       duration: BALANCE.skills.kilitTrap.duration, ownerTeam: player.team, ownerId: player.id,
@@ -733,7 +784,7 @@ function useSkillOne(state: MatchState, player: PlayerState, action: PlayerInput
     player.shieldAngle = Math.atan2(aim.y - player.y, aim.x - player.x);
     player.skillCooldown = BALANCE.skills.demirShield.cooldown;
   } else if (player.hero === 'UMAY' &&
-    distance(player, aim) <= BALANCE.skills.umayHeal.range && cellAt(aim.x, aim.y) !== '#' &&
+    distance(player, aim) <= BALANCE.skills.umayHeal.range && cellAt(aim.x, aim.y, state.mapId) !== '#' &&
     hasLineOfSight(state, player, aim, player)) {
     addAbilityEffect(state, player, {
       ...aim, kind: 'circle', mode: 'heal', radius: BALANCE.skills.umayHeal.radius,
@@ -755,7 +806,7 @@ function useSkillOne(state: MatchState, player: PlayerState, action: PlayerInput
       player.skillCooldown = BALANCE.skills.vegaBackstep.cooldown;
     }
   } else if (player.hero === 'BORA' &&
-    distance(player, aim) <= BALANCE.skills.boraLightning.range && cellAt(aim.x, aim.y) !== '#' &&
+    distance(player, aim) <= BALANCE.skills.boraLightning.range && cellAt(aim.x, aim.y, state.mapId) !== '#' &&
     hasLineOfSight(state, player, aim, player)) {
     addAbilityEffect(state, player, {
       x: player.x, y: player.y, endX: aim.x, endY: aim.y, kind: 'line', mode: 'damage-stun',
@@ -769,20 +820,20 @@ function useSkillOne(state: MatchState, player: PlayerState, action: PlayerInput
 function useSkillTwo(state: MatchState, player: PlayerState, action: PlayerInput): void {
   if (!action.skill2 || action.skillCancel || player.skillCooldown2 > 0 || player.reload > 0 || player.stunned > 0) return;
   const center = { x: action.aimX, y: action.aimY };
-  if (player.hero === 'KOR' && distance(player, center) <= BALANCE.skills.korFlash.range && cellAt(center.x, center.y) !== '#') {
+  if (player.hero === 'KOR' && distance(player, center) <= BALANCE.skills.korFlash.range && cellAt(center.x, center.y, state.mapId) !== '#') {
     addAbilityEffect(state, player, {
       ...center, kind: 'circle', mode: 'blind', radius: BALANCE.skills.korFlash.radius,
       warning: 0, duration: BALANCE.skills.korFlash.duration,
     });
     player.skillCooldown2 = BALANCE.skills.korFlash.cooldown;
   } else if (player.hero === 'SIS' && distance(player, center) <= BALANCE.skills.sisToxic.range &&
-    cellAt(center.x, center.y) !== '#') {
+    cellAt(center.x, center.y, state.mapId) !== '#') {
     state.smokeFields.push({
       ...center, kind: 'toxic', radius: BALANCE.skills.sisToxic.radius,
       duration: BALANCE.skills.sisToxic.duration, ownerTeam: player.team, ownerId: player.id, damageRemainder: 0,
     });
     player.skillCooldown2 = BALANCE.skills.sisToxic.cooldown;
-  } else if (player.hero === 'KILIT' && cellAt(center.x, center.y) !== '#' &&
+  } else if (player.hero === 'KILIT' && cellAt(center.x, center.y, state.mapId) !== '#' &&
     distance(player, center) <= BALANCE.skills.kilitWall.range && hasLineOfSight(state, player, center, player)) {
     const dx = center.x - player.x;
     const dy = center.y - player.y;
@@ -791,7 +842,7 @@ function useSkillTwo(state: MatchState, player: PlayerState, action: PlayerInput
     const perpendicularY = dx / length * BALANCE.skills.kilitWall.length / 2;
     const endX = center.x + perpendicularX;
     const endY = center.y + perpendicularY;
-    if (cellAt(endX, endY) !== '#' && cellAt(center.x - perpendicularX, center.y - perpendicularY) !== '#') {
+    if (cellAt(endX, endY, state.mapId) !== '#' && cellAt(center.x - perpendicularX, center.y - perpendicularY, state.mapId) !== '#') {
       state.smokeFields.push({
         ...center, kind: 'wall', radius: BALANCE.skills.kilitWall.thickness,
         duration: BALANCE.skills.kilitWall.duration, ownerTeam: player.team, ownerId: player.id,
@@ -829,7 +880,7 @@ function useSkillTwo(state: MatchState, player: PlayerState, action: PlayerInput
     }
   } else if (player.hero === 'VEGA' && player.iceTrapsPlaced < BALANCE.skills.vegaMine.perRoundLimit &&
     !state.smokeFields.some(field => field.kind === 'ice' && field.ownerId === player.id) &&
-    distance(player, center) <= BALANCE.skills.vegaMine.range && cellAt(center.x, center.y) !== '#') {
+    distance(player, center) <= BALANCE.skills.vegaMine.range && cellAt(center.x, center.y, state.mapId) !== '#') {
     state.smokeFields.push({
       ...center, kind: 'ice', radius: 0.18, duration: BALANCE.skills.vegaMine.duration,
       ownerTeam: player.team, ownerId: player.id, hp: BALANCE.skills.vegaMine.hp,
@@ -837,7 +888,7 @@ function useSkillTwo(state: MatchState, player: PlayerState, action: PlayerInput
     player.iceTrapsPlaced++;
     player.skillCooldown2 = BALANCE.skills.vegaMine.cooldown;
   } else if (player.hero === 'BORA' && distance(player, center) <= BALANCE.skills.boraVortex.range &&
-    cellAt(center.x, center.y) !== '#' && hasLineOfSight(state, player, center, player)) {
+    cellAt(center.x, center.y, state.mapId) !== '#' && hasLineOfSight(state, player, center, player)) {
     addAbilityEffect(state, player, {
       ...center, kind: 'circle', mode: 'vortex', radius: BALANCE.skills.boraVortex.radius,
       warning: BALANCE.skills.boraVortex.warning, duration: BALANCE.skills.boraVortex.duration,
@@ -889,11 +940,11 @@ function useUltimate(state: MatchState, player: PlayerState, action: PlayerInput
   }
   if (player.ultimateCharge < cost) return;
   if (player.hero === 'SIS' &&
-    (distance(player, aim) > BALANCE.skills.sisBlackout.range || cellAt(aim.x, aim.y) === '#')) return;
+    (distance(player, aim) > BALANCE.skills.sisBlackout.range || cellAt(aim.x, aim.y, state.mapId) === '#')) return;
   if (player.hero === 'KILIT' &&
-    (distance(player, aim) > 3 || cellAt(aim.x, aim.y) === '#' || !hasLineOfSight(state, player, aim, player))) return;
+    (distance(player, aim) > 3 || cellAt(aim.x, aim.y, state.mapId) === '#' || !hasLineOfSight(state, player, aim, player))) return;
   if (player.hero === 'BORA' &&
-    (distance(player, aim) > BALANCE.skills.boraStorm.range || cellAt(aim.x, aim.y) === '#' ||
+    (distance(player, aim) > BALANCE.skills.boraStorm.range || cellAt(aim.x, aim.y, state.mapId) === '#' ||
       !hasLineOfSight(state, player, aim, player))) return;
   if (player.hero === 'VEGA' && distance(player, aim) === 0) return;
 
@@ -929,7 +980,7 @@ function useUltimate(state: MatchState, player: PlayerState, action: PlayerInput
     const dx = aim.x - player.x;
     const dy = aim.y - player.y;
     const length = Math.hypot(dx, dy);
-    const range = Math.min(length, MARKET_MAP[0]!.length);
+    const range = Math.min(length, mapFor(state.mapId)[0]!.length);
     addAbilityEffect(state, player, {
       x: player.x, y: player.y, endX: player.x + dx / length * range, endY: player.y + dy / length * range,
       kind: 'line', mode: 'ray', radius: 0.14, width: 0.14,
@@ -995,7 +1046,7 @@ function resetRound(state: MatchState): void {
     player.hitConfirmPrecision = false;
     player.shotFlash = 0;
     player.ultimateCharge = Math.min(BALANCE.ultimateCost[player.hero], player.ultimateCharge + BALANCE.ultimate.roundStartCharge);
-    const spawn = spawnFor(player.team === state.attackers, Number(player.id.at(-1)));
+    const spawn = spawnFor(player.team === state.attackers, Number(player.id.at(-1)), state.mapId);
     player.x = spawn.x;
     player.y = spawn.y;
   }
@@ -1029,17 +1080,17 @@ export function tickGameWithInputs(
     return state;
   }
   const actionFor = (player: PlayerState): PlayerInput => player.isBot
-    ? botInput(state, player)
+    ? state.trainingMode ? { moveX: 0, moveY: 0, aimX: player.x, aimY: player.y } : botInput(state, player)
     : playerInputs.get(player.id) ?? { moveX: 0, moveY: 0, aimX: player.x, aimY: player.y };
   if (state.phase === 'active') {
     for (const player of state.players) {
       const echo = playerInputs.get(player.id)?.echo;
       if (!echo || player.alive || player.echoUsed) continue;
       const point = {
-        x: Math.max(1, Math.min(MARKET_MAP[0]!.length - 2, echo.x)),
-        y: Math.max(1, Math.min(MARKET_MAP.length - 2, echo.y)),
+        x: Math.max(1, Math.min(mapFor(state.mapId)[0]!.length - 2, echo.x)),
+        y: Math.max(1, Math.min(mapFor(state.mapId).length - 2, echo.y)),
       };
-      if (isWalkable(point.x, point.y)) {
+      if (isWalkable(point.x, point.y, state.mapId)) {
         const marker: EchoMarker = {
           ownerTeam: player.team, ownerId: player.id, ...point, warning: BALANCE.echo.warning, reveal: 0,
         };
@@ -1069,7 +1120,7 @@ export function tickGameWithInputs(
     for (const player of state.players) {
       if (!player.alive) continue;
       const action = actionFor(player);
-      const home = spawnFor(player.team === state.attackers, 1);
+      const home = spawnFor(player.team === state.attackers, 1, state.mapId);
       const before = { x: player.x, y: player.y };
       const beforeMove = { x: player.x, y: player.y };
       movePlayer(state, player, action.moveX, action.moveY, delta);
@@ -1091,7 +1142,8 @@ export function tickGameWithInputs(
     if (state.phaseTime <= 0) resetRound(state);
     return state;
   } else if (state.phase === 'active') {
-    state.roundTime = Math.max(0, state.roundTime - delta);
+    if (state.trainingMode === 'range') state.roundTime = BALANCE.round.duration;
+    else state.roundTime = Math.max(0, state.roundTime - delta);
   }
   if (state.phase !== 'active') return state;
 
@@ -1204,8 +1256,13 @@ export function tickGameWithInputs(
     if (action.reload && player.reload === 0 && player.ammo < BALANCE.heroes[player.hero].magazine) {
       player.reload = BALANCE.heroes[player.hero].reload;
     }
+    const skillOneReady = player.skillCooldown === 0;
+    const skillTwoReady = player.skillCooldown2 === 0;
     useSkillOne(state, player, action);
     useSkillTwo(state, player, action);
+    if ((skillOneReady && player.skillCooldown > 0) || (skillTwoReady && player.skillCooldown2 > 0)) {
+      player.skillCasts = (player.skillCasts ?? 0) + 1;
+    }
     useUltimate(state, player, action, delta);
     if (player.hero === 'VEGA') {
       const chargeTime = BALANCE.heroes.VEGA.chargeTime;
@@ -1245,8 +1302,8 @@ export function tickGameWithInputs(
     if (state.core.status === 'carried' && state.core.carrierId === player.id) {
       state.core.x = player.x;
       state.core.y = player.y;
-      if (isAttack(state, player.team) && action.interact && player.stunned === 0 && !movement && !firing && player.damageFlash === 0 && withinSite(player) &&
-        (state.roundTime > 0 || player.plantProgress > 0)) player.plantProgress += delta;
+      if (isAttack(state, player.team) && action.interact && player.stunned === 0 && !movement && !firing && player.damageFlash === 0 && withinSite(player, state.mapId) &&
+        (state.trainingMode || state.roundTime > 0 || player.plantProgress > 0)) player.plantProgress += delta;
       else player.plantProgress = 0;
       if (player.plantProgress >= BALANCE.round.plant - delta * 1e-4) {
         state.core = { status: 'planted', x: player.x, y: player.y, fuse: BALANCE.round.coreFuse, defuseProgress: 0 };
@@ -1280,17 +1337,19 @@ export function tickGameWithInputs(
       return state;
     }
   }
-  if (state.core.status === 'planted') {
+  if (state.core.status === 'planted' && !state.trainingMode) {
     state.core.fuse -= delta;
     if (state.core.fuse <= 0) { finishRound(state, state.attackers); return state; }
   }
-  const living = (team: Team) => state.players.some(player => player.team === team && player.alive);
-  if (!living('sun') && !living('moon')) { finishRound(state, state.core.status === 'planted' ? state.attackers : otherTeam(state.attackers)); return state; }
-  if (!living(state.attackers) && state.core.status !== 'planted') { finishRound(state, otherTeam(state.attackers)); return state; }
-  if (!living(otherTeam(state.attackers))) { finishRound(state, state.attackers); return state; }
-  if (state.roundTime <= 0 && state.core.status !== 'planted') {
-    const carrier = state.players.find(player => player.id === state.core.carrierId);
-    if (!carrier?.plantProgress) finishRound(state, otherTeam(state.attackers));
+  if (!state.trainingMode) {
+    const living = (team: Team) => state.players.some(player => player.team === team && player.alive);
+    if (!living('sun') && !living('moon')) { finishRound(state, state.core.status === 'planted' ? state.attackers : otherTeam(state.attackers)); return state; }
+    if (!living(state.attackers) && state.core.status !== 'planted') { finishRound(state, otherTeam(state.attackers)); return state; }
+    if (!living(otherTeam(state.attackers))) { finishRound(state, state.attackers); return state; }
+    if (state.roundTime <= 0 && state.core.status !== 'planted') {
+      const carrier = state.players.find(player => player.id === state.core.carrierId);
+      if (!carrier?.plantProgress) finishRound(state, otherTeam(state.attackers));
+    }
   }
   return state;
 }

@@ -1,10 +1,13 @@
 import Phaser from 'phaser';
 import { BALANCE } from '../shared/balance';
-import { MARKET_MAP } from '../shared/map';
+import { closestSite, mapFor, type MapId } from '../shared/map';
 import type { MatchState, PlayerInput } from '../shared/model';
 import { tileVisible, visibleAbilityEffects, visibleEffects, visibleEnemies } from '../shared/simulation';
+import { getStage6Copy, type AppLanguage } from '../i18n/stage6';
+import { tutorialStepIndex } from '../shared/tutorial';
 
-type Language = 'tr' | 'en';
+type Language = AppLanguage;
+type TeamColorMode = 'standard' | 'deuteranopia' | 'tritanopia';
 type RefValue<T> = { current: T };
 type LiveInput = PlayerInput & {
   touchMoveX: number;
@@ -19,40 +22,51 @@ type LiveInput = PlayerInput & {
 };
 
 const tileSize = 32;
-const mapWidth = MARKET_MAP[0]!.length;
-const mapHeight = MARKET_MAP.length;
-const mapText = {
-  tr: { a: 'FISKIYE', b: 'SAAT' },
-  en: { a: 'FOUNTAIN', b: 'CLOCK' },
-};
-
 export class BattleScene extends Phaser.Scene {
   private graphics!: Phaser.GameObjects.Graphics;
   private readonly stateRef: RefValue<MatchState | null>;
   private readonly inputRef: RefValue<LiveInput>;
   private readonly language: Language;
+  private readonly lowGraphics: boolean;
+  private readonly teamColors: TeamColorMode;
+  private readonly soundEnabled: boolean;
   private keys?: Record<string, Phaser.Input.Keyboard.Key>;
   private pointerFire = false;
   private mapDrawn = false;
   private audio?: AudioContext;
+  private audioWarningShown = false;
   private previousAmmo = -1;
   private previousHumanHp = -1;
   private previousHitConfirm = 0;
+  private previousSkillCasts = 0;
+  private previousCoreStatus?: MatchState['core']['status'];
+  private lastFootstep = 0;
   private lastDraw = 0;
 
-  constructor(stateRef: RefValue<MatchState | null>, inputRef: RefValue<LiveInput>, language: Language) {
+  constructor(
+    stateRef: RefValue<MatchState | null>,
+    inputRef: RefValue<LiveInput>,
+    language: Language,
+    lowGraphics = false,
+    teamColors: TeamColorMode = 'standard',
+    soundEnabled = true,
+  ) {
     super('Battle');
     this.stateRef = stateRef;
     this.inputRef = inputRef;
     this.language = language;
+    this.lowGraphics = lowGraphics;
+    this.teamColors = teamColors;
+    this.soundEnabled = soundEnabled;
   }
 
   create(): void {
     this.graphics = this.add.graphics();
     this.graphics.setDepth(5);
-    this.cameras.main.setBounds(0, 0, mapWidth * tileSize, mapHeight * tileSize);
+    const map = mapFor(this.stateRef.current?.mapId);
+    this.cameras.main.setBounds(0, 0, map[0]!.length * tileSize, map.length * tileSize);
     this.cameras.main.setZoom(1.65);
-    this.drawMarket();
+    this.drawMap();
     this.keys = this.input.keyboard?.addKeys('W,A,S,D,R,E,ONE,TWO,Q,ESC') as Record<string, Phaser.Input.Keyboard.Key>;
     this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
       this.inputRef.current.aimX = pointer.worldX / tileSize;
@@ -69,6 +83,11 @@ export class BattleScene extends Phaser.Scene {
     this.input.on('pointerup', () => { this.pointerFire = false; });
     const human = this.stateRef.current?.players.find(player => player.human);
     if (human) this.cameras.main.centerOn(human.x * tileSize, human.y * tileSize);
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+      if (this.audio && this.audio.state !== 'closed') {
+        void this.audio.close().catch(error => console.warn('Audio context could not be closed.', error));
+      }
+    });
   }
 
   update(time: number): void {
@@ -90,58 +109,84 @@ export class BattleScene extends Phaser.Scene {
     live.skillCancel = live.skillCancel || keys.ESC!.isDown || !!live.touchSkillCancel;
     this.cameras.main.centerOn(human.x * tileSize, human.y * tileSize);
     if (human.ammo < this.previousAmmo) {
-      this.playShot();
-      this.cameras.main.shake(BALANCE.feedback.recoilDurationMs, BALANCE.feedback.recoilIntensity);
+      if (this.soundEnabled) this.playShot();
+      if (!this.lowGraphics) this.cameras.main.shake(BALANCE.feedback.recoilDurationMs, BALANCE.feedback.recoilIntensity);
+    }
+    const skillCasts = human.skillCasts ?? 0;
+    if (skillCasts > this.previousSkillCasts) this.playSkillCue();
+    if (state.core.status === 'planted' && this.previousCoreStatus !== 'planted') this.playCoreCue();
+    if (Math.hypot(live.moveX, live.moveY) > 0.1 && time - this.lastFootstep > 360) {
+      this.playFootstep();
+      this.lastFootstep = time;
     }
     const precisionHit = (human.lastHitPrecision && human.hp < this.previousHumanHp) ||
       (human.hitConfirmPrecision && human.hitConfirm > this.previousHitConfirm);
     if (precisionHit) {
-      this.playPrecisionHit();
-      navigator.vibrate?.(BALANCE.feedback.precisionVibrationMs);
+      if (this.soundEnabled) this.playPrecisionHit();
+      if (!this.lowGraphics) navigator.vibrate?.(BALANCE.feedback.precisionVibrationMs);
     }
     this.previousAmmo = human.ammo;
     this.previousHumanHp = human.hp;
     this.previousHitConfirm = human.hitConfirm;
-    if (time - this.lastDraw >= 1000 / BALANCE.tickRate) {
+    this.previousSkillCasts = skillCasts;
+    this.previousCoreStatus = state.core.status;
+    if (time - this.lastDraw >= 1000 / (this.lowGraphics ? BALANCE.graphics.lowDrawRate : BALANCE.tickRate)) {
       this.lastDraw = time;
       this.drawWorld(state, human);
     }
   }
 
-  private drawMarket(): void {
+  private drawMap(): void {
     if (this.mapDrawn) return;
     this.mapDrawn = true;
-    const map = this.add.graphics();
-    map.setDepth(0);
-    MARKET_MAP.forEach((row, y) => [...row].forEach((tile, x) => {
+    const mapId: MapId = this.stateRef.current?.mapId ?? 'market';
+    const grid = mapFor(mapId);
+    const harbor = mapId === 'harbor';
+    const graphics = this.add.graphics();
+    graphics.setDepth(0);
+    grid.forEach((row, y) => [...row].forEach((tile, x) => {
       const px = x * tileSize;
       const py = y * tileSize;
-      const color = tile === '#' ? 0x26313c : tile === 'A' || tile === 'B' ? 0x8f7658 : 0x495449;
-      map.fillStyle(color, 1);
-      map.fillRect(px, py, tileSize, tileSize);
-      map.lineStyle(1, 0x18232a, 0.42);
-      map.strokeRect(px, py, tileSize, tileSize);
-      if (tile === 'b') {
-        map.fillStyle(0x6c8953, 1);
-        map.fillCircle(px + 12, py + 17, 8);
-        map.fillCircle(px + 22, py + 13, 7);
-        map.fillStyle(0xacc277, 0.8);
-        map.fillCircle(px + 13, py + 15, 2);
+      const color = tile === '#'
+        ? harbor ? 0x29323a : 0x26313c
+        : tile === 'A' || tile === 'B'
+          ? harbor ? tile === 'A' ? 0x7f604d : 0x596f7d : 0x8f7658
+          : harbor ? 0x46525b : 0x495449;
+      graphics.fillStyle(color, 1);
+      graphics.fillRect(px, py, tileSize, tileSize);
+      if (!this.lowGraphics) {
+        graphics.lineStyle(1, 0x18232a, 0.42);
+        graphics.strokeRect(px, py, tileSize, tileSize);
+      }
+      if (tile === 'b' && !this.lowGraphics) {
+        graphics.fillStyle(harbor ? 0x687763 : 0x6c8953, 1);
+        graphics.fillCircle(px + 12, py + 17, 8);
+        graphics.fillCircle(px + 22, py + 13, 7);
+        graphics.fillStyle(0xacc277, 0.8);
+        graphics.fillCircle(px + 13, py + 15, 2);
       }
       if (tile === 'A' || tile === 'B') {
-        map.fillStyle(tile === 'A' ? 0xd2ad67 : 0x9b8054, 0.45);
-        map.fillCircle(px + 16, py + 16, 10);
+        graphics.fillStyle(harbor ? tile === 'A' ? 0xd27d49 : 0x6f9bb2 : tile === 'A' ? 0xd2ad67 : 0x9b8054, 0.45);
+        graphics.fillCircle(px + 16, py + 16, 10);
       }
     }));
-    this.add.text(5.2 * tileSize, 4.1 * tileSize, `A  ${mapText[this.language].a}`, { color: '#f6d897', fontFamily: 'Arial', fontSize: '12px', fontStyle: 'bold' }).setDepth(6);
-    this.add.text(24 * tileSize, 4.1 * tileSize, `B  ${mapText[this.language].b}`, { color: '#f6d897', fontFamily: 'Arial', fontSize: '12px', fontStyle: 'bold' }).setDepth(6);
+    const mapCopy = getStage6Copy(this.language);
+    const labels = harbor ? mapCopy.harborCallouts : mapCopy.marketCallouts;
+    for (const [label, x, y] of labels) {
+      this.add.text(x * tileSize, y * tileSize, label, {
+        color: '#f6d897', fontFamily: 'Arial', fontSize: harbor ? '9px' : '12px', fontStyle: 'bold',
+      }).setDepth(6);
+    }
   }
 
   private drawWorld(state: MatchState, human: NonNullable<MatchState['players'][number]>): void {
     const graphics = this.graphics;
     graphics.clear();
-    for (let y = 0; y < mapHeight; y++) {
-      for (let x = 0; x < mapWidth; x++) {
+    const map = mapFor(state.mapId);
+    const width = map[0]!.length;
+    const height = map.length;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
         if (!tileVisible(state, human.team, { x: x + 0.5, y: y + 0.5 })) {
           graphics.fillStyle(0x0b111a, 0.72);
           graphics.fillRect(x * tileSize, y * tileSize, tileSize, tileSize);
@@ -225,9 +270,13 @@ export class BattleScene extends Phaser.Scene {
       if (target.team !== human.team && !enemies.includes(target) && !echoSeen) continue;
       const x = target.x * tileSize;
       const y = target.y * tileSize;
-      const color = target.team === human.team ? 0x52a9ff : 0xff6159;
+      const color = target.team === human.team
+        ? this.teamColors === 'tritanopia' ? 0x42c89b : 0x52a9ff
+        : this.teamColors === 'standard' ? 0xff6159 : 0xf2a43a;
       graphics.fillStyle(color, 1);
-      graphics.fillCircle(x, y, 10);
+      if (target.team !== human.team && this.teamColors !== 'standard') {
+        graphics.fillTriangle(x, y - 11, x - 10, y + 8, x + 10, y + 8);
+      } else graphics.fillCircle(x, y, 10);
       if (target.shieldTime > 0) {
         graphics.lineStyle(3, 0x85d8ff, 0.9);
         graphics.strokeCircle(x, y, 16);
@@ -258,6 +307,26 @@ export class BattleScene extends Phaser.Scene {
       graphics.fillStyle(target.hp > BALANCE.feedback.lowHealthThreshold ? 0x70d497 : 0xff765f, 1);
       graphics.fillRect(x - 12, y - 19, 24 * target.hp / BALANCE.heroes[target.hero].hp, 4);
     }
+    if (state.trainingMode === 'tutorial') {
+      const step = tutorialStepIndex(state);
+      const marker = step === 0
+        ? { x: human.x, y: human.y - BALANCE.tutorial.movementMarkerDistance }
+        : step === 4 ? closestSite(human, state.mapId)
+          : state.players.find(actor => actor.team !== human.team && actor.alive) ?? human;
+      const x = marker.x * tileSize;
+      const y = marker.y * tileSize;
+      graphics.lineStyle(2, 0xffc83d, 0.95);
+      graphics.strokeCircle(x, y, 18);
+      graphics.lineBetween(x - 24, y, x - 12, y);
+      graphics.lineBetween(x + 12, y, x + 24, y);
+      graphics.lineBetween(x, y - 24, x, y - 12);
+      graphics.lineBetween(x, y + 12, x, y + 24);
+    } else if (state.trainingMode === 'range') {
+      for (const target of state.players.filter(actor => actor.isBot && actor.team !== human.team)) {
+        graphics.lineStyle(2, 0xffc83d, 0.72);
+        graphics.strokeCircle(target.x * tileSize, target.y * tileSize, BALANCE.player.radius * tileSize + 7);
+      }
+    }
     if (human.hitConfirm > 0) {
       const aim = this.inputRef.current;
       const x = aim.aimX * tileSize;
@@ -272,40 +341,56 @@ export class BattleScene extends Phaser.Scene {
   }
 
   private playShot(): void {
-    try {
-      this.audio ??= new AudioContext();
-      const oscillator = this.audio.createOscillator();
-      const gain = this.audio.createGain();
-      oscillator.type = 'triangle';
-      oscillator.frequency.setValueAtTime(220, this.audio.currentTime);
-      oscillator.frequency.exponentialRampToValueAtTime(75, this.audio.currentTime + 0.07);
-      gain.gain.setValueAtTime(0.035, this.audio.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, this.audio.currentTime + 0.07);
-      oscillator.connect(gain);
-      gain.connect(this.audio.destination);
-      oscillator.start();
-      oscillator.stop(this.audio.currentTime + 0.07);
-    } catch {
-      // Audio is an enhancement; browsers may disable it before user interaction.
-    }
+    this.playTone(220, 75, 0.07, 'triangle', 0.035);
   }
 
   private playPrecisionHit(): void {
+    this.playTone(660, 440, 0.08, 'sine', 0.035);
+  }
+
+  private playSkillCue(): void {
+    this.playTone(430, 720, 0.12, 'sawtooth', 0.02);
+  }
+
+  private playCoreCue(): void {
+    this.playTone(310, 180, 0.22, 'triangle', 0.03);
+  }
+
+  private playFootstep(): void {
+    this.playTone(135, 95, 0.045, 'sine', 0.008);
+  }
+
+  private playTone(
+    startFrequency: number,
+    endFrequency: number,
+    duration: number,
+    type: OscillatorType,
+    volume: number,
+  ): void {
+    if (!this.soundEnabled || this.audioWarningShown) return;
     try {
       this.audio ??= new AudioContext();
+      if (this.audio.state === 'suspended') {
+        void this.audio.resume().catch(error => this.warnAudio(error));
+      }
       const oscillator = this.audio.createOscillator();
       const gain = this.audio.createGain();
-      oscillator.type = 'sine';
-      oscillator.frequency.setValueAtTime(660, this.audio.currentTime);
-      oscillator.frequency.exponentialRampToValueAtTime(440, this.audio.currentTime + 0.08);
-      gain.gain.setValueAtTime(0.035, this.audio.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, this.audio.currentTime + 0.08);
+      oscillator.type = type;
+      oscillator.frequency.setValueAtTime(startFrequency, this.audio.currentTime);
+      oscillator.frequency.exponentialRampToValueAtTime(endFrequency, this.audio.currentTime + duration);
+      gain.gain.setValueAtTime(volume, this.audio.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, this.audio.currentTime + duration);
       oscillator.connect(gain);
       gain.connect(this.audio.destination);
       oscillator.start();
-      oscillator.stop(this.audio.currentTime + 0.08);
-    } catch {
-      // Haptics and hit audio are optional browser features.
+      oscillator.stop(this.audio.currentTime + duration);
+    } catch (error) {
+      this.warnAudio(error);
     }
+  }
+
+  private warnAudio(error: unknown): void {
+    this.audioWarningShown = true;
+    console.warn('Optional synthesized audio is unavailable.', error);
   }
 }
